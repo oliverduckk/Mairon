@@ -247,6 +247,7 @@ def _request_cloud_restatement(authority, local_state):
             "I can't safely resume earlier context in cloud processing. "
             "Please restate the relevant details after /cloud."
         ),
+        provider_kind="core_restatement",
         local_state=local_state, cloud_state=None, core_authority=authority,
     )
 

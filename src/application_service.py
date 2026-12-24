@@ -1773,6 +1773,8 @@ class MaironApplication:
         if getattr(result, "provider_kind", None) == "local_fallback":
             model_used = self.local_model_name
             self._emit_event("[Router] " + str(result.reason))
+        elif getattr(result, "provider_kind", None) == "core_restatement":
+            model_used = "Core"
         answer = str(
             getattr(
                 result,
@@ -1994,7 +1996,7 @@ class MaironApplication:
             answer = safe_answer
             self.cloud_state = None
 
-        if provider_kind in {"cloud", "local_instruction"}:
+        if provider_kind in {"cloud", "local_instruction", "core_restatement"}:
             # Project only the final, sanitised visible exchange into local
             # conversation. No model/tool invocation or historical replay.
             self.local_state = append_visible_turn_to_model_history(
@@ -2056,13 +2058,13 @@ class MaironApplication:
 
             if operation:
                 self._pending_history_records.pop(operation, None)
-            self._schedule_semantic_title_if_first_turn(
-                session_id=(
-                    self.session_id
-                ),
-                user_text=user_text,
-                assistant_text=answer,
-            )
+            # Even first-turn title generation would dispatch a local model.
+            if provider_kind != "core_restatement":
+                self._schedule_semantic_title_if_first_turn(
+                    session_id=self.session_id,
+                    user_text=user_text,
+                    assistant_text=answer,
+                )
 
         except Exception as exc:
             self._emit_event(

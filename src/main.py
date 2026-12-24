@@ -1263,6 +1263,11 @@ while True:
             action_confirmed=result.action_outcome == "confirmed_created")
         local_state = project_action_history(result, user_input, published_answer, mairon_instructions)
         cloud_state = None
+    source = "cloud" if result.provider_kind == "cloud" else "local"
+    if result.provider_kind == "core_restatement":
+        # A deterministic Core reply has no model candidate or remote receipt.
+        source = "core"
+        published_answer, _ = sanitise_visible_response(user_input, str(result.answer or ""))
     if result.provider_kind in {"cloud", "local_instruction"}:
         # The visible history must match what Oliver actually received. If
         # safety changes cloud text, the server-held response ID is no longer
@@ -1282,10 +1287,10 @@ while True:
         user_input=user_input,
         answer=published_answer,
         response_timer=response_timer,
-        source=("cloud" if result.provider_kind == "cloud" else "local"),
+        source=source,
     )
-    if result.provider_kind in {"cloud", "local_instruction"}:
-        # Reuse only the sanitised, published cloud reply on the local side.
+    if result.provider_kind in {"cloud", "local_instruction", "core_restatement"}:
+        # Project the sanitised, published exchange once into local history.
         # The cloud SDK never receives this list as previous_response_id.
         local_state = append_visible_turn_to_model_history(
             current_state=local_state, user_input=user_input,

@@ -170,8 +170,63 @@ _CONTEXT_ONLY_PROMPTS = frozenset({
 })
 
 
+# These are complete, ungrounded operands, not keywords to search for in a
+# subject, quotation or source. A stateless cloud turn has no prior answer
+# or ordered list to which they could refer.
+_PRIOR_ANSWER = (
+    r"(?:(?:your|our|the|that|this) (?:last |previous |earlier )?"
+    r"(?:explanation|answer|reply|response|example|point|analysis|discussion|comparison|list)"
+    r"|what you (?:just )?(?:said|wrote|explained)|where (?:you|we) left off)"
+)
+_LIST_ITEM = (
+    r"(?:(?:the )?(?:first|second|third|fourth|fifth|last|other|next|former|latter|1st|2nd|3rd)"
+    r" (?:one|option|item|example|point|choice|result|suggestion)"
+    r"|the (?:first|second|third|last|former|latter|other)"
+    r"|the (?:first|second) and (?:the )?(?:second|third|last) (?:ones|options|items|examples)"
+    r"|(?:option|item|number) (?:one|two|three|[1-9]))"
+)
+_REFERENCE = (
+    rf"(?:{_PRIOR_ANSWER}|{_LIST_ITEM}|it|that|this|them|those|these|both|the above"
+    r"|(?:this|that) (?:one|part|idea|option|concept)|(?:those|these|the) two"
+    r"(?: options| items| examples| suggestions)?)"
+)
+_FOLLOW_UP = re.compile(
+    rf"(?:(?:continue|resume|finish|carry on|go on|keep going)(?: with| from| explaining)? (?:{_REFERENCE}|explaining)"
+    r"|(?:explain|clarify|summari[sz]e|repeat|rephrase|expand on|elaborate on|tell me more about"
+    rf"|go into more detail (?:on|about)|walk me through|what about|how about) {_REFERENCE}"
+    rf"|(?:compare|contrast) {_REFERENCE}(?: (?:with|to|and|against|versus) {_REFERENCE})?"
+    rf"|(?:how (?:do|does) (?:they|{_REFERENCE}) compare|how (?:are|is) (?:they|{_REFERENCE}) different)"
+    rf"|(?:what (?:is|was)|which is|why|what do you mean by) {_REFERENCE}"
+    rf"|{_LIST_ITEM}|carry on|go into more detail|pick up where (?:you|we) left off)"
+    r"(?: again| further| in (?:more )?detail| in simpler terms| a bit more| more simply)?"
+)
+
+
 def requires_prior_cloud_context(prompt: Any) -> bool:
-    """Only reject clearly context-only cloud follow-ups; avoid broad guessing."""
+    """Recognise bounded context-only turns before either cloud entry can fall back."""
     if not isinstance(prompt, str):
         return False
-    return prompt.strip().lower().rstrip("?! .") in _CONTEXT_ONLY_PROMPTS
+    text = " ".join(prompt.casefold().split()).rstrip("?! .")
+    # Remove request framing only. Full matching leaves explicit topics,
+    # comparison operands and user-supplied text available for normal routing.
+    text = re.sub(r"^(?:please,? )?(?:(?:can|could|would|will) you )?(?:please,? )?", "", text)
+    text = re.sub(r",? please$", "", text)
+    if text in _CONTEXT_ONLY_PROMPTS or _FOLLOW_UP.fullmatch(text):
+        return True
+    # Preserve explicit separators before considering a conjunction inside
+    # an operand (e.g. "the second one with Linux and Windows").
+    comparison = re.fullmatch(r"(?:compare|contrast) ([\w -]{1,100}) (?:with|to|against|versus) ([\w -]{1,100})", text)
+    if comparison and any(re.fullmatch(_REFERENCE, side) for side in comparison.groups()):
+        return True
+    joined = re.fullmatch(r"(?:compare|contrast) ([\w -]{1,100}) and ([\w -]{1,100})", text)
+    if not joined:
+        return False
+    left, right = joined.groups()
+    if re.fullmatch(_REFERENCE, right):
+        return True
+    # Coordinated ordinals can share a named subject, as in "the first
+    # and second laws of motion". The first ordinal is not a missing item.
+    if (left in {"the first", "the second", "the third", "the last"}
+            and re.match(r"(?:the )?(?:first|second|third|last|[a-z-]+th|\d+(?:st|nd|rd|th)) ", right)):
+        return False
+    return re.fullmatch(_REFERENCE, left) is not None
