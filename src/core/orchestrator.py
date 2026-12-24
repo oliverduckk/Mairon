@@ -29,6 +29,7 @@ from core.user_statement_recall import extract_latest_stated_colour
 from core.turn_state import (
     TurnState,
 )
+from core.routing_envelope import bind_prepared_task, routing_envelope
 from core.workflow_result import (
     WorkflowResult,
 )
@@ -328,15 +329,41 @@ class MaironCore:
         deterministic workflow Core already owns.
         """
 
-        turn = self._resolve_turn(
-            user_input
-        )
+        envelope = routing_envelope(user_input)
+        turn = self._resolve_turn(envelope.task_text)
 
         route = (
             route_epistemic_authority(
                 turn
             )
         )
+
+        explicit = envelope.purpose == "explicit_cloud_request"
+        if explicit or route.mode == "bounded_instructional_explanation":
+            # Classify once against the semantic input. Never let a routing
+            # prefix invoke the prepared local workflows below or seed their
+            # referents. Local actions require their own affirmative ingress.
+            if explicit and (
+                turn.requested_action or turn.should_use_tools or turn.requires_private_data
+                or route.private_data_required or turn.intent not in {
+                    "factual_question", "recommendation_request", "casual_conversation",
+                    "acknowledge", "share_opinion", "none",
+                }
+            ):
+                blocked = TurnState(raw_text=envelope.task_text, intent="none", speech_act="statement")
+                route = route_epistemic_authority(blocked)
+                contract = build_answer_contract(blocked, route)
+                bind_prepared_task(blocked, envelope)
+                return CoreDecision(
+                    blocked, route, contract,
+                    direct_response="Please ask a public question after /cloud. Submit a local action separately.",
+                )
+            # The original raw message goes to history. The classification,
+            # route and complete answer contract refer to the exact task text.
+            contract = build_answer_contract(turn, route)
+            bind_prepared_task(turn, envelope)
+            self.conversation_state.update_from_turn(turn)
+            return CoreDecision(turn, route, contract)
 
         workflow_result = None
         direct_response = None
@@ -1974,6 +2001,11 @@ class MaironCore:
         # --------------------------------------------------
         # Non-workflow conversation
         # --------------------------------------------------
+
+        if turn.intent == "factual_question" and route.mode == "public_source_verified":
+            # Bind the original local question before any later request for
+            # cloud approval. This adds no tool permission or export grant.
+            bind_prepared_task(turn, envelope)
 
         contract = build_answer_contract(
             turn=turn,

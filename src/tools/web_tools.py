@@ -3,7 +3,7 @@ import os
 from dotenv import load_dotenv
 from tavily import TavilyClient
 from core.external_data_admission import (
-    admit_external, dispatch_external, safe_external_errors, ExternalDataDenied, public_service_result, canonical_external_text,
+    admit_external, dispatch_external, safe_external_errors, ExternalDataDenied, public_service_result, canonical_external_text, contains_secret,
 )
 from tools.public_url_policy import public_http_url
 
@@ -243,7 +243,7 @@ def web_read(
             }
 
         result = results[0]
-        if public_http_url(result.get("url", url)) is None:
+        if public_http_url(result.get("url")) is None:
             raise ExternalDataDenied("The extracted source is not eligible public evidence.")
 
         content = result.get(
@@ -257,6 +257,13 @@ def web_read(
                 "message": "The webpage contained no readable content."
             }
 
+        # Screen the original extracted text before the local context cap can
+        # discard a secret-bearing suffix. Truncation never establishes trust.
+        if not isinstance(content, str) or "\x00" in content or contains_secret(content):
+            raise ExternalDataDenied("The extracted source is not eligible public evidence.")
+        content.encode("utf-8")
+        original_content_characters = len(content)
+
         # Hard context-size safety limit.
         # Query-focused extraction should normally be much smaller,
         # but this prevents huge pages from overwhelming the model.
@@ -267,12 +274,19 @@ def web_read(
                 :MAX_CONTENT_CHARACTERS
             ]
 
-        return public_service_result(admission, {
+        public_result = {
             "success": True,
-            "url": result.get("url", url),
+            "url": result["url"],
             "focus": focus,
             "content": content
-        })
+        }
+        if original_content_characters > len(content):
+            public_result.update(
+                partial=True, truncated=True,
+                original_content_characters=original_content_characters,
+                retained_content_characters=len(content),
+            )
+        return public_service_result(admission, public_result)
 
     except ExternalDataDenied:
         raise

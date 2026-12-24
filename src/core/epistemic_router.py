@@ -504,6 +504,21 @@ def route_epistemic_authority(
                 reason="The requested private fact was explicitly supplied in a recent user turn.",
             )
 
+        from core.instructional_answer import instructional_request
+        from core.routing_envelope import optional_cloud_available
+        if (optional_cloud_available.get() and instructional_request(turn.raw_text) is not None
+                and turn.subject is None and not turn.entities and not turn.is_follow_up
+                and not turn.resolved_referents and not turn.unresolved_referents
+                and not turn.requested_action and not turn.should_use_tools
+                and not turn.requires_private_data and not turn.requires_live_data):
+            return EpistemicRoute(
+                authority="local_instructional_reference",
+                mode="bounded_instructional_explanation",
+                verification_required=True,
+                allow_model_memory=False,
+                reason="Core verifies the public definition and worked example against its reviewed local reference.",
+            )
+
         factual_mode = classify_factual_authority(
             turn.entities.get("factual_query") or turn.raw_text
         )

@@ -11,6 +11,8 @@ from typing import FrozenSet
 
 _ACTIVE_SCOPE = ContextVar("mairon_active_tool_scope", default=None)
 _ACTIVE_TURN = ContextVar("mairon_prepared_authority", default=None)
+_ACTIVE_OWNER = ContextVar("mairon_provider_owner", default=None)
+_CLOUD_EFFECT = ContextVar("mairon_cloud_effect", default=None)
 _ISSUER = object()
 
 
@@ -86,10 +88,11 @@ def provider_tool_scope(provider, core_authority, advertised_names):
     intent = core_authority.runtime.intent
     turn = getattr(core_authority, "turn", None)
     action = str(getattr(turn, "requested_action", "") or "").strip()
-    if intent in _NO_TOOL_INTENTS:
+    if intent in _NO_TOOL_INTENTS or core_authority.runtime.epistemic_mode == "bounded_instructional_explanation":
         allowed = frozenset()
     elif provider == "cloud":
-        allowed = _PUBLIC_READS - {"get_route"}
+        from core.cloud_obligations import require_compatible
+        allowed = frozenset(require_compatible(core_authority).allowed_tools)
     else:
         allowed = _PUBLIC_READS
         if core_authority.private_data_required or bool(
@@ -145,12 +148,52 @@ def provider_turn(core_authority, *, state_owner_id=None):
     from core.external_data_admission import external_provider_turn
     from core.local_write_authority import local_write_turn
     token = _ACTIVE_TURN.set(core_authority)
+    owner_token = _ACTIVE_OWNER.set(state_owner_id)
     try:
         with night_provider_turn(core_authority, state_owner_id), external_provider_turn(core_authority), local_write_turn(core_authority):
             yield
     finally:
+        _ACTIVE_OWNER.reset(owner_token)
         _ACTIVE_TURN.reset(token)
 
 
 def current_turn_authority():
     return _ACTIVE_TURN.get()
+
+
+def current_turn_owner():
+    return _ACTIVE_OWNER.get()
+
+
+@contextmanager
+def cloud_effect_grant(grant, prompt):
+    """Bind the final executor to the same issued egress/task capability."""
+    grant.require(prompt)
+    grant.require_current_task()
+    token = _CLOUD_EFFECT.set((grant, prompt))
+    try:
+        yield
+    finally:
+        _CLOUD_EFFECT.reset(token)
+
+
+def admit_cloud_effect(name, arguments):
+    bound = _CLOUD_EFFECT.get()
+    if bound is None:
+        return False
+    grant, prompt = bound
+    try:
+        grant.require(prompt)
+        grant.require_current_task()
+        if current_turn_authority() is not grant._source_authority:
+            return False
+        with grant._lock:
+            if (name not in grant._decision.allowed_tools
+                    or grant._tool_used or not grant._initial_used or grant._followup_used
+                    or name != 'web_read'
+                    or arguments != {'url': grant._decision.request.url, 'focus': ''}):
+                return False
+            grant._tool_used = True
+        return True
+    except Exception:
+        return False

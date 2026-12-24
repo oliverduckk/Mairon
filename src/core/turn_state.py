@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from core.routing_envelope import RoutingEnvelope
+
 
 @dataclass
 class TurnState:
@@ -31,6 +33,8 @@ class TurnState:
 
     confidence: float = 0.0
     reasons: List[str] = field(default_factory=list)
+    # Current-process authority only. Do not restore from to_dict()/history.
+    routing_envelope: Optional[RoutingEnvelope] = None
 
     def add_reason(self, reason: str) -> None:
         value = str(reason or "").strip()

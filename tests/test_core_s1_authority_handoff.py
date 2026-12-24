@@ -3,7 +3,9 @@
 Run as: python tests/test_core_s1_authority_handoff.py
 The test-only SDK stubs deliberately prevent model, OAuth and web calls.
 """
+import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -17,7 +19,7 @@ import application_service as app_module
 from application_service import MaironApplication
 from core import router
 from core.cloud_export import issue_cloud_export_grant, admit_cloud_initial
-from core.provider_state import CloudContinuation, eligible_cloud_continuation
+from core.provider_state import eligible_cloud_continuation
 from core.authority_handoff import (
     CoreAuthorityUnavailable, prepare_core_turn, seal_prepared_turn,
 )
@@ -104,7 +106,28 @@ def app(core, local, cloud=None):
     return result
 
 
+QUOTE_PARAGRAPH = "The phrase penguin habitat appears in this complete paragraph."
+
+
+@contextmanager
+def recorded_quote():
+    """Use the same recording sinks and typed Responses objects as the integration suite."""
+    from test_core_int02_quote_application import cloud, typed
+    external = cloud.fixture.ExternalDataTests()
+    external.setUp()
+    sdk = cloud.SDK(typed(cloud.response(calls=[cloud.function()])),
+                    lambda payload: typed(cloud.select_first(payload)))
+    try:
+        with mock.patch.object(external, "extract", side_effect=cloud.recorded_extract(external)):
+            yield sdk, external.calls
+    finally:
+        external.doCleanups()
+
+
 def run():
+    from core.orchestrator import MaironCore
+    from int02_quote_fixture import QUOTE_PROMPT, QUOTE_URL, quote_authority
+    from tools.tool_admission import provider_turn
     checks = 0
     with mock.patch.object(app_module, "capture_user_preference", return_value=None), \
          mock.patch.object(app_module, "build_user_preference_recall_response", return_value=None), \
@@ -199,15 +222,23 @@ def run():
         assert local.calls[-1][1]["core_answer_contract"].source == "structured"
         checks += 1
 
-        # 1B:T9 cloud three-field result for eligible /cloud requests.
-        a = app(Core(contract=contract()), Local(), cloud)
-        outcome = a.submit_text("/cloud A test question")
-        assert outcome.status == "answered" and outcome.answer == "Cloud reply."
-        assert len(cloud.calls) == 1 and isinstance(a.cloud_state, CloudContinuation)
-        assert a.cloud_state.response_id == "resp_123"
-        assert eligible_cloud_continuation(
-            a.cloud_state, owner_id=a.session_id, model_id="gpt-5.6-luna",
-        ) is a.cloud_state
+        # 1B:T9 an eligible cloud request publishes the supported answer under
+        # the actual post-policy Core contract. Neither SDK ID is reusable state.
+        with recorded_quote() as (sdk, reads):
+            a = app(MaironCore(), Local(), openai_provider)
+            a.cloud_ai["client"] = sdk
+            raw = "/cloud " + QUOTE_PROMPT
+            with mock.patch.object(a.core, "prepare_turn", wraps=a.core.prepare_turn) as prepare:
+                outcome = a.submit_text(raw)
+            prepare.assert_called_once_with(raw)
+            assert outcome.status == "answered" and "\n" + QUOTE_PARAGRAPH + "\n" in outcome.answer
+            assert "\n" + QUOTE_URL + "\n" in outcome.answer
+            assert len(sdk.calls) == 2 and len(reads) == 1 and not a.local_ai["module"].calls
+            assert a.cloud_state is None and all(x["previous_response_id"] is None for x in sdk.calls)
+            assert eligible_cloud_continuation(
+                a.cloud_state, owner_id=a.session_id, model_id="gpt-5.6-luna",
+                backend_client=sdk,
+            ) is None
         checks += 1
 
         # Cloud mandatory verified claims / private workflows are unsupported.
@@ -224,6 +255,32 @@ def run():
         denied_a = app(Core(contract=metadata_only), Local(), Cloud())
         denied = denied_a.submit_text("/cloud A test question")
         assert denied.status == "error" and not denied_a.cloud_ai["module"].calls
+        checks += 1
+
+        # A well-formed eligible request with an additional mandatory obligation
+        # keeps its exact constraint on the local path. Nothing reaches the SDK.
+        for field in ("required_claims", "metadata"):
+            core = MaironCore()
+            make = core.prepare_turn
+            def prepare_restricted(text):
+                decision = make(text)
+                if field == "required_claims":
+                    decision.answer_contract.required_claims.append("Required verified result")
+                else:
+                    decision.answer_contract.metadata["required_data"] = {"origin": "fixture"}
+                return decision
+            local_only, unused = Local(), Cloud()
+            a = app(core, local_only, unused)
+            with mock.patch.object(core, "prepare_turn", side_effect=prepare_restricted) as prepare:
+                outcome = a.submit_text("/cloud " + QUOTE_PROMPT)
+            prepare.assert_called_once_with("/cloud " + QUOTE_PROMPT)
+            assert outcome.status == "answered" and outcome.answer == "A grounded reply."
+            assert len(local_only.calls) == 1 and unused.calls == []
+            received = local_only.calls[0][1]["core_answer_contract"]
+            if field == "required_claims":
+                assert received.required_claims == ("Required verified result",)
+            else:
+                assert received.metadata["required_data"] == {"origin": "fixture"}
         checks += 1
 
         # Malformed required field disagreement is not permissively repaired.
@@ -260,46 +317,56 @@ def run():
         assert execute.call_count == 1 and accepted.status == "answered"
         checks += 1
 
-        # Cloud approval and decline both retain the original typed authority.
+        # The original unrestricted proof task remains useful locally. Cloud
+        # recommendation or prose for that task belongs to the deferred register.
         prompt = "Please derive a rigorous formal proof of a byzantine distributed system consensus protocol with comprehensive analysis"
-        a = app(Core(contract=contract()), Local(), Cloud())
-        first = a.submit_text(prompt)
-        assert first.status == "cloud_approval_required"
-        approved = a.resolve_pending_approval(True)
-        assert approved.status == "answered" and approved.answer == "Cloud reply."
-        checks += 1
-        a = app(Core(contract=contract()), Local(), Cloud())
-        assert a.submit_text(prompt).status == "cloud_approval_required"
-        declined = a.resolve_pending_approval(False)
-        assert declined.status == "answered" and declined.answer == "A grounded reply."
-        assert a.local_ai["module"].calls[-1][1]["allow_cloud_escalation"] is False
-        checks += 1
+        a = app(MaironCore(), Local(), Cloud())
+        local_proof = a.submit_text(prompt)
+        assert local_proof.status == "answered" and local_proof.answer == "A grounded reply."
+        assert len(a.local_ai["module"].calls) == 1 and not a.cloud_ai["module"].calls
+        # An actual supported escalation and its decline use the one prepared
+        # request. Before approval the user has disclosed nothing to either sink.
+        for approve in (True, False):
+            with recorded_quote() as (sdk, reads):
+                producer = Local(escalation="Request permission for the public read.")
+                a = app(MaironCore(), producer, openai_provider)
+                a.cloud_ai["client"] = sdk
+                with mock.patch.object(a.core, "prepare_turn", wraps=a.core.prepare_turn) as prepare:
+                    first = a.submit_text(QUOTE_PROMPT)
+                    assert first.status == "cloud_approval_required"
+                    assert not sdk.calls and not reads
+                    pending = a._pending.core_authority
+                    assert producer.calls[0][1]["core_answer_contract"] is pending.runtime
+                    result = a.resolve_pending_approval(approve)
+                prepare.assert_called_once_with(QUOTE_PROMPT)
+                assert result.status == "answered" and a.cloud_state is None
+                if approve:
+                    assert "\n" + QUOTE_PARAGRAPH + "\n" in result.answer
+                    assert len(sdk.calls) == 2 and len(reads) == 1 and len(producer.calls) == 1
+                else:
+                    assert result.answer == "A grounded reply." and not sdk.calls and not reads
+                    assert producer.calls[-1][1]["allow_cloud_escalation"] is False
+                    assert producer.calls[-1][1]["core_answer_contract"] is pending.runtime
+            checks += 1
 
         # 1B:T9 fake Responses API: one function call, one follow-up, 3 fields.
-        outputs = []
-        class Responses:
-            def create(self, **kw):
-                outputs.append(kw)
-                if len(outputs) == 1:
-                    return SimpleNamespace(
-                        id="one", output=[SimpleNamespace(
-                            type="function_call", name="get_weather", arguments='{"location":"Sydney"}',
-                            call_id="c1",
-                        )], output_text="",
-                    )
-                return SimpleNamespace(id="two",output=[],output_text="Done")
-        cloud_authority = seal_prepared_turn(Core(contract=contract()).prepare_turn("weather"))
-        export_grant = issue_cloud_export_grant(
-            cloud_authority, "weather", purpose="explicit_cloud_request",
-        )
-        cloud_instructions = admit_cloud_initial(export_grant, "weather").payload["instructions"]
-        with mock.patch.object(openai_provider, "execute_tool", return_value={"success":True}):
-            response = openai_provider.get_response(
-                SimpleNamespace(responses=Responses()), "weather", cloud_instructions,
-                core_answer_contract=cloud_authority.runtime, cloud_export=export_grant,
-            )
-        assert response == ("Done", "two", None)
-        assert len(outputs) == 2 and outputs[1]["previous_response_id"] == "one"
+        with recorded_quote() as (sdk, reads):
+            cloud_authority = quote_authority()
+            grant = issue_cloud_export_grant(
+                cloud_authority, QUOTE_PROMPT, purpose="explicit_cloud_request", backend_client=sdk)
+            instructions = admit_cloud_initial(grant, QUOTE_PROMPT).payload["instructions"]
+            with provider_turn(cloud_authority):
+                answer, identity, action = openai_provider.get_response(
+                    sdk, QUOTE_PROMPT, instructions, core_answer_contract=cloud_authority.runtime,
+                    cloud_export=grant)
+            assert "\n" + QUOTE_PARAGRAPH + "\n" in answer and identity == "resp_final" and action is None
+            assert len(sdk.calls) == 2 and len(reads) == 1
+            first_call, result_input = sdk.calls[1]["input"]
+            assert first_call["call_id"] == result_input["call_id"] == "call_public"
+            assert json.loads(first_call["arguments"]) == {"url": QUOTE_URL, "focus": ""}
+            assert result_input["type"] == "function_call_output" and sdk.calls[1]["tools"] == []
+            assert all(payload["store"] is False and payload["previous_response_id"] is None
+                       for payload in sdk.calls)
         checks += 1
 
         # Provider ingress must reject an explicitly supplied weaker contract

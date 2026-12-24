@@ -11,6 +11,7 @@ from voice.tts import load_tts, speak
 from core.action_manager import describe_action
 from core.acceptance_shadow import emit_shadow_record
 from core.acceptance_publication import emit_publication_record
+from core.conversation_claim_boundary import apply_conversational_claim_boundary
 from core.orchestrator import MaironCore
 from core.authority_handoff import (
     CORE_UNAVAILABLE_MESSAGE, prepare_core_turn, seal_prepared_turn,
@@ -23,6 +24,7 @@ from core.conversation_state import (
     append_visible_turn_to_model_history,
 )
 from core.router import (
+    parse_cloud_command,
     approve_cloud_escalation,
     approve_pending_action,
     decline_cloud_escalation,
@@ -888,7 +890,7 @@ while True:
     # --------------------------------------------------
 
     try:
-        user_preference_result = capture_user_preference(
+        user_preference_result = None if parse_cloud_command(user_input)[0] else capture_user_preference(
             user_text=user_input,
             previous_assistant_text=last_assistant_answer,
             previous_user_text=last_user_input,
@@ -932,7 +934,7 @@ while True:
 
     try:
         preference_recall_answer = (
-            build_user_preference_recall_response(
+            None if parse_cloud_command(user_input)[0] else build_user_preference_recall_response(
                 user_text=user_input,
                 user_name=input_name,
             )
@@ -972,7 +974,7 @@ while True:
     # --------------------------------------------------
 
     with preparing(workflow_state, TERMINAL_SESSION_ID, user_input):
-        preparation = prepare_core_turn(mairon_core, user_input)
+        preparation = prepare_core_turn(mairon_core, user_input, cloud_available=cloud_ai is not None)
     if preparation.status == "unavailable":
         print("[Core] Preparation unavailable; provider continuation blocked.")
         emit_final_response(
@@ -1074,6 +1076,8 @@ while True:
         # Normal model turns receive Core's structured per-turn contract as
         # part of the system instructions.
         try:
+            apply_conversational_claim_boundary(turn=core_decision.turn,
+                route=core_decision.epistemic_route, contract=core_decision.answer_contract)
             core_authority = seal_prepared_turn(core_decision)
             turn_instructions = (
                 mairon_instructions
@@ -1171,6 +1175,7 @@ while True:
                     core_authority=core_authority,
                     state_owner_id=TERMINAL_SESSION_ID,
                     workflow_state=workflow_state,
+                    local_ai=local_ai,
                 )
 
             else:
@@ -1258,15 +1263,20 @@ while True:
             action_confirmed=result.action_outcome == "confirmed_created")
         local_state = project_action_history(result, user_input, published_answer, mairon_instructions)
         cloud_state = None
-    if result.provider_kind == "cloud":
+    if result.provider_kind in {"cloud", "local_instruction"}:
         # The visible history must match what Oliver actually received. If
         # safety changes cloud text, the server-held response ID is no longer
         # a faithful continuation of the published conversation.
         published_answer, safety_reason = sanitise_visible_response(
             user_input, str(result.answer or ""),
         )
-        if safety_reason:
+        from core.candidate_presentation import check_candidate_presentation
+        published_answer, rejected = check_candidate_presentation(
+            result, user_input, TERMINAL_SESSION_ID, published_answer)
+        if safety_reason or rejected:
             cloud_state = None
+        if rejected:
+            result.status = "error"
 
     emit_final_response(
         user_input=user_input,
@@ -1274,7 +1284,7 @@ while True:
         response_timer=response_timer,
         source=("cloud" if result.provider_kind == "cloud" else "local"),
     )
-    if result.provider_kind == "cloud" and result.status == "answered":
+    if result.provider_kind in {"cloud", "local_instruction"}:
         # Reuse only the sanitised, published cloud reply on the local side.
         # The cloud SDK never receives this list as previous_response_id.
         local_state = append_visible_turn_to_model_history(

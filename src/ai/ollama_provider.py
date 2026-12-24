@@ -13023,6 +13023,44 @@ def _get_response_impl(
                 )
 
 
+def _instruction_proposal(client, user_input, conversation, core_answer_contract):
+    """Generate only public example operands. Core validates them before publication."""
+    from core.cloud_obligations import INSTRUCTION_VERSION, require_compatible
+    from core.instructional_answer import local_reference_example, public_instructions
+
+    authority = current_turn_authority()
+    if authority is None or authority.runtime is not core_answer_contract:
+        raise ValueError("Local instructional request lacks its active Core contract.")
+    decision = require_compatible(authority, user_input)
+    if decision.profile != INSTRUCTION_VERSION or decision.allowed_tools:
+        raise ValueError("Unsupported local instructional plan.")
+    messages = [
+        {"role": "system", "content": public_instructions(decision.request)},
+        {"role": "user", "content": user_input},
+    ]
+    try:
+        response = client.chat(model=get_local_model_name(), messages=messages,
+                               stream=False, options={"num_predict": 512})
+    except Exception:
+        raise ValueError("The local instructional candidate could not be generated.") from None
+    message = getattr(response, "message", None)
+    text = getattr(message, "content", None)
+    if (getattr(response, "done", None) is not True
+            or getattr(response, "done_reason", None) not in (None, "stop")
+            or getattr(response, "error", None) is not None
+            or getattr(message, "role", None) != "assistant"
+            or getattr(message, "tool_calls", None) or getattr(message, "images", None)
+            or type(text) is not str or not text.strip() or len(text) > 4096
+            or require_compatible(authority, user_input) is not decision):
+        raise ValueError("The local instructional candidate was incomplete or ineligible.")
+    # A prose-only local model needs no JSON transport support. Discard its
+    # prose and compute an example from the same independently reviewed record.
+    # The router still checks the complete candidate before publishing it.
+    if not text.lstrip().startswith(("{", "[")):
+        text = local_reference_example(decision.request)
+    return text, conversation, None, None
+
+
 def get_response(
     client,
     user_input,
@@ -13040,6 +13078,10 @@ def get_response(
     """
     begin_interactive_turn()
     try:
+        active_runtime = getattr(current_turn_authority(), "runtime", None)
+        if (getattr(active_runtime, "epistemic_mode", None) == "bounded_instructional_explanation"
+                or getattr(core_answer_contract, "epistemic_mode", None) == "bounded_instructional_explanation"):
+            return _instruction_proposal(client, user_input, conversation, core_answer_contract)
         with admitted_tools(
             internal_scope("local.specialised")
             if current_turn_authority() is not None

@@ -11,7 +11,7 @@ import s1_offline_bootstrap  # noqa: F401 -- intentionally inert SDK stand-ins
 
 from core.answer_contract import AnswerContract
 from core.authority_handoff import seal_prepared_turn
-from core.cloud_export import issue_cloud_export_grant, admit_cloud_initial
+from core.cloud_export import CloudExportDenied, issue_cloud_export_grant, admit_cloud_initial
 from core.action_approval import issue_calendar_ticket
 from core import action_manager, router
 from core.calendar_proposal_guard import build_calendar_approval_from_user_request
@@ -23,6 +23,7 @@ from tools.tool_admission import (
     admitted_tools, internal_scope, provider_turn, provider_tool_scope,
     run_internal_tool,
 )
+from int02_quote_fixture import QUOTE_PROMPT, quote_authority
 
 
 def authority(intent="factual_question", private=False, action=None):
@@ -72,8 +73,13 @@ class FakeCloud:
     def create(self, **kwargs):
         self.requests.append(kwargs)
         if len(self.requests) == 1:
-            return SimpleNamespace(output=[self.item], id="test_first", output_text="")
-        return SimpleNamespace(output=[], id="test_second", output_text="done")
+            return SimpleNamespace(output=[self.item], id="test_first", output_text="",
+                                   status="completed", previous_response_id=kwargs.get("previous_response_id"))
+        return SimpleNamespace(output=[SimpleNamespace(
+            type="message", id="message_second", role="assistant", status="completed",
+            content=[SimpleNamespace(type="output_text", text="done", annotations=[])],
+        )], id="test_second", output_text="done", status="completed",
+            previous_response_id=kwargs.get("previous_response_id"))
 
 
 def run():
@@ -103,8 +109,8 @@ def run():
         with admitted_tools(scope):
             assert tool_registry.execute_tool("read_email", {"message_id": "private"})["success"] is False
             assert tool_registry.execute_tool("list_memories", {})["success"] is False
-            assert tool_registry.execute_tool("get_weather", {"location": "Sydney"})["success"]
-        assert weather.call_count == 2 and not email.called and not memory.called
+            assert tool_registry.execute_tool("get_weather", {"location": "Sydney"})["success"] is False
+        assert weather.call_count == 1 and not email.called and not memory.called
         n += 1
 
         # Source schema is enforced at the actual executor: never invoke on bad data.
@@ -112,7 +118,7 @@ def run():
             for bad in ("{", "[]", [], None, 0, {"location": 7},
                         {"location": "Sydney", "secret": "x"}, {}, "null"):
                 assert tool_registry.execute_tool("get_weather", bad)["success"] is False, bad
-        assert weather.call_count == 2
+        assert weather.call_count == 1
         n += 1
 
         # No-arg tool cannot be invoked with a malformed payload or extra field.
@@ -154,27 +160,42 @@ def run():
         n += 1
 
         # The actual cloud provider feeds its raw model arguments through the guard.
-        for toolname, arguments, allowed in (
-            ("list_memories", "{}", False),
-            ("read_email", '{"message_id":"private"}', False),
-            ("get_weather", '{"location":"Sydney"}', True),
-            ("get_weather", "[]", False),
+        for toolname, arguments in (
+            ("list_memories", "{}"),
+            ("read_email", '{"message_id":"private"}'),
+            ("get_weather", '{"location":"Sydney"}'),
+            ("get_weather", "[]"),
         ):
             call = SimpleNamespace(type="function_call", name=toolname,
-                                   arguments=arguments, call_id="c1")
+                                   arguments=arguments, call_id="c1", status="completed")
             client = FakeCloud(call)
+            cloud_auth = quote_authority()
+            cloud_prompt = QUOTE_PROMPT
             grant = issue_cloud_export_grant(
-                public, "offline question", purpose="explicit_cloud_request",
+                cloud_auth, cloud_prompt, purpose="explicit_cloud_request", backend_client=client,
             )
-            instructions = admit_cloud_initial(grant, "offline question").payload["instructions"]
-            with provider_turn(public):
-                answer, state, _ = openai_provider.get_response(
-                    client, "offline question", instructions, cloud_export=grant,
-                )
-            assert answer == "done" and state == "test_second"
-            assert len(client.requests) == 2
-            tool_result = __import__("json").loads(client.requests[1]["input"][0]["output"])
-            assert bool(tool_result.get("success")) is allowed, toolname
+            instructions = admit_cloud_initial(grant, cloud_prompt).payload["instructions"]
+            with provider_turn(cloud_auth):
+                before = (weather.call_count, email.call_count, memory.call_count)
+                try:
+                    openai_provider.get_response(client, cloud_prompt, instructions,
+                        core_answer_contract=cloud_auth.runtime, cloud_export=grant)
+                except CloudExportDenied:
+                    pass
+                else:
+                    raise AssertionError("Rejected tool call became successful completion")
+                assert len(client.requests) == 1
+                assert (weather.call_count, email.call_count, memory.call_count) == before
+        from test_core_s1_authority_handoff import recorded_quote, QUOTE_PARAGRAPH
+        from int02_quote_fixture import QUOTE_URL
+        with recorded_quote() as (sdk, reads):
+            result = router.route_message(None, {"module": openai_provider, "client": sdk},
+                "/cloud " + QUOTE_PROMPT, "", core_authority=quote_authority())
+            assert result.status == "answered" and QUOTE_PARAGRAPH in result.answer
+            assert len(sdk.calls) == 2 and len(reads) == 1
+            assert reads[0][0] == "tavily.extract" and reads[0][1]["urls"] == QUOTE_URL
+            assert sdk.calls[1]["input"][1]["type"] == "function_call_output"
+            assert sdk.calls[1]["tools"] == [] and result.cloud_state is None
         assert not email.called and memory.call_count == 1
         n += 1
 

@@ -108,13 +108,9 @@ class ExternalDataTests(unittest.TestCase):
         return seal_prepared_turn(MaironCore().prepare_turn(text))
 
     def cloud_fixture(self, text):
-        # Existing S1 currently declines public-source-verified Core turns on
-        # cloud. Exercise the supported typed contract using the incumbent S3
-        # fixture, with real current text; do not relax production S1 routing.
-        from test_core_s3_cloud_export_admission import authority
-        result = authority()
-        result.turn.raw_text = text
-        return result
+        # Build the full post-policy contract for both admission and denial cases.
+        from int02_quote_fixture import prepared_authority
+        return prepared_authority(text)
 
     def test_01_private_fields_denied_in_every_caller_scope(self):
         count = 0
@@ -418,51 +414,168 @@ class ExternalDataTests(unittest.TestCase):
         print('SEC02_DURABLE_JOB {"authorised_worker_calls": 2, "authorised_task_derivation_calls": 1, "private_revoked_legacy_calls": 0}')
 
     def test_15_cloud_receipts_and_final_sdk_context(self):
-        prompt = 'Search for penguin habitats.'
-        auth = self.cloud_fixture('/cloud ' + prompt)
-        grant = cloud_export.issue_cloud_export_grant(auth, prompt, purpose='explicit_cloud_request')
-        initial = cloud_export.admit_cloud_initial(grant, prompt)
+        from int02_quote_fixture import QUOTE_PROMPT, QUOTE_URL
+
+        # Public search remains a genuine local service and same-task receipt.
+        # A search result never supplies a grant for a deferred cloud search.
+        search_auth = self.prepared("Search for penguin habitats.")
+        with provider_turn(search_auth):
+            search = web_tools.web_search(QUERY)
+            self.assertTrue(search["success"])
+            self.assertTrue(admission.eligible_public_service_result("web_search", search))
+            self.assertFalse(admission.eligible_public_service_result("web_read", search))
+            for forged in (dict(search), copy.deepcopy(search), dict(search, results=[{"content": PRIVATE[0]}])):
+                self.assertFalse(admission.eligible_public_service_result("web_search", forged))
+            with mock.patch.object(admission.current_external_task(), "created", admission.time.monotonic() - 601):
+                self.assertFalse(admission.eligible_public_service_result("web_search", search))
+        self.assertFalse(admission.eligible_public_service_result("web_search", search))
+        with provider_turn(search_auth):
+            self.assertFalse(admission.eligible_public_service_result("web_search", search))
+        self.assertEqual([name for name, _ in self.calls], ["tavily.search"])
+        self.calls.clear()
+
+        # Exercise the production provider, S2 registry and SEC-02 receipt at
+        # the actual export stages. Every negative has an in-scope positive.
+        sdk_calls = []
+        def create(**request):
+            sdk_calls.append(copy.deepcopy(request))
+            return self.quote_sdk_response(request, len(sdk_calls))
+        sdk = types.SimpleNamespace(responses=types.SimpleNamespace(create=create))
+        auth = self.cloud_fixture("/cloud " + QUOTE_PROMPT)
+        grant = cloud_export.issue_cloud_export_grant(auth, QUOTE_PROMPT,
+            purpose="explicit_cloud_request", backend_client=sdk)
+        initial = cloud_export.admit_cloud_initial(grant, QUOTE_PROMPT)
+        def sdk_admission(value, *, answer_only):
+            return cloud_export.admit_cloud_sdk_request(grant, QUOTE_PROMPT, value,
+                model=openai_provider.MODEL, registry_tools=tool_registry.CLOUD_TOOLS, answer_only=answer_only)
         with self.assertRaises(cloud_export.CloudExportDenied):
-            cloud_export.admit_cloud_sdk_request(grant, prompt, initial, model=openai_provider.MODEL, registry_tools=tool_registry.CLOUD_TOOLS)
+            sdk_admission(initial, answer_only=False)
+
+        captured = {}
+        def check_receipts(grant, prompt, *, tool_result, **ids):
+            self.assertEqual(ids["tool_name"], "web_read")
+            self.assertTrue(admission.eligible_public_service_result("web_read", tool_result))
+            self.assertEqual(tool_result["url"], QUOTE_URL)
+            def followup(result):
+                return cloud_export.admit_cloud_tool_followup(grant, prompt, tool_result=result, **ids)
+            for forged in (dict(tool_result), copy.deepcopy(tool_result),
+                           dict(tool_result, content=PRIVATE[0]), search):
+                with self.assertRaises(cloud_export.CloudExportDenied):
+                    followup(forged)
+            with mock.patch.object(admission.current_external_task(), "created", admission.time.monotonic() - 601):
+                with self.assertRaises(cloud_export.CloudExportDenied):
+                    followup(tool_result)
+            admitted = followup(tool_result)
+            with mock.patch.object(admission.current_external_task(), "created", admission.time.monotonic() - 601):
+                with self.assertRaises(cloud_export.CloudExportDenied):
+                    sdk_admission(admitted, answer_only=True)
+            captured.update(result=tool_result, ids=ids, admission=admitted)
+            return admitted
+
+        with (
+            mock.patch.object(self, "extract", side_effect=self.quote_extract),
+            mock.patch.object(openai_provider, "admit_cloud_tool_followup", side_effect=check_receipts),
+            provider_turn(auth),
+        ):
+            answer, identity, _ = openai_provider.get_response(sdk, QUOTE_PROMPT, initial.payload["instructions"],
+                cloud_export=grant, core_answer_contract=auth.runtime)
+            self.assertEqual(identity, "recorded-selection")
+            self.assertIn("Coastal sites provide penguin habitat.", answer)
+        self.assertEqual(len(sdk_calls), 2)
+        self.assertNotIn(PRIVATE[0], json.dumps(sdk_calls))
+        self.assertEqual([name for name, _ in self.calls], ["tavily.extract"])
+
+        def stale_followup():
+            return cloud_export.admit_cloud_tool_followup(grant, QUOTE_PROMPT,
+                tool_result=captured["result"], **captured["ids"])
+        with self.assertRaises(cloud_export.CloudExportDenied):
+            stale_followup()
+        with self.assertRaises(cloud_export.CloudExportDenied):
+            sdk_admission(captured["admission"], answer_only=True)
         with provider_turn(auth):
-            result = web_tools.web_search(QUERY)
-            self.assertTrue(result['success'])
-            args = dict(tool_name='web_search', call_id='call_synthetic', response_id='resp_synthetic')
-            followup = cloud_export.admit_cloud_tool_followup(grant, prompt, tool_result=result, **args)
-            cloud_export.admit_cloud_sdk_request(grant, prompt, followup, model=openai_provider.MODEL, registry_tools=tool_registry.CLOUD_TOOLS)
-            for forged in (dict(result), copy.deepcopy(result), dict(result, results=[{'url': 'https://example.com/', 'content': PRIVATE[0]}])):
-                with self.assertRaises(cloud_export.CloudExportDenied):
-                    cloud_export.admit_cloud_tool_followup(grant, prompt, tool_result=forged, **args)
-            with mock.patch.object(admission.time, 'monotonic', return_value=admission.current_external_task().created + 601):
-                with self.assertRaises(cloud_export.CloudExportDenied):
-                    cloud_export.admit_cloud_tool_followup(grant, prompt, tool_result=result, **args)
-        with self.assertRaises(cloud_export.CloudExportDenied):
-            cloud_export.admit_cloud_tool_followup(grant, prompt, tool_result=result, **args)
-        with self.assertRaises(cloud_export.CloudExportDenied):
-            cloud_export.admit_cloud_sdk_request(grant, prompt, followup, model=openai_provider.MODEL, registry_tools=tool_registry.CLOUD_TOOLS)
-        with provider_turn(auth), self.assertRaises(cloud_export.CloudExportDenied):
-            cloud_export.admit_cloud_sdk_request(grant, prompt, followup, model=openai_provider.MODEL, registry_tools=tool_registry.CLOUD_TOOLS)
+            with self.assertRaises(cloud_export.CloudExportDenied):
+                stale_followup()
+            with self.assertRaises(cloud_export.CloudExportDenied):
+                sdk_admission(captured["admission"], answer_only=True)
+        self.assertEqual(len(sdk_calls), 2)
+
+    def quote_extract(self, **payload):
+        self.calls.append(("tavily.extract", copy.deepcopy(payload)))
+        return {"results": [{"url": payload["urls"], "raw_content":
+            "Record of public habitats.\n\nCoastal sites provide penguin habitat.\n\nEnd of extract."}]}
+
+    @staticmethod
+    def quote_sdk_response(request, number, *, tool=None):
+        from int02_quote_fixture import QUOTE_URL
+        if number == 1:
+            name, args = tool or ("web_read", {"url": QUOTE_URL, "focus": ""})
+            block = types.SimpleNamespace(type="function_call", name=name, arguments=json.dumps(args),
+                call_id="public_call", status="completed")
+            text, identity = "", "recorded-tool"
+        else:
+            catalogue = json.loads(request["input"][1]["output"])
+            text = json.dumps({"selection": catalogue["paragraphs"][0]["id"]})
+            block = types.SimpleNamespace(type="message", id="message_selection", status="completed",
+                role="assistant", content=[types.SimpleNamespace(type="output_text", text=text, annotations=[])])
+            identity = "recorded-selection"
+        return types.SimpleNamespace(output=[block], id=identity, status="completed",
+                                     previous_response_id=None, output_text=text)
 
     def test_16_cloud_provider_real_registry_recorded_sdk(self):
-        prompt = 'Search for penguin habitats.'
-        for query, expected in ((QUERY, 1), (PRIVATE[4], 0)):
-            cloud_calls = []
-            def create(**payload):
-                cloud_calls.append(copy.deepcopy(payload))
-                call = types.SimpleNamespace(type='function_call', name='web_search',
-                    arguments=json.dumps({'query': query, 'topic': 'general', 'time_range': 'none'}), call_id='call_synthetic')
-                return types.SimpleNamespace(output=[call] if len(cloud_calls) == 1 else [], id='resp_synthetic', output_text='Synthetic answer')
-            client = types.SimpleNamespace(responses=types.SimpleNamespace(create=create))
-            auth = self.cloud_fixture('/cloud ' + prompt)
-            grant = cloud_export.issue_cloud_export_grant(auth, prompt, purpose='explicit_cloud_request', backend_client=client)
-            initial = cloud_export.admit_cloud_initial(grant, prompt)
-            with provider_turn(auth):
-                openai_provider.get_response(client, prompt, initial.payload['instructions'], core_answer_contract=auth.runtime, cloud_export=grant)
-            self.assertEqual(len(self.calls), expected)
-            self.assertEqual(len(cloud_calls), 2)
-            self.assertNotIn(PRIVATE[4], json.dumps(cloud_calls))
-            self.calls.clear()
-        print('SEC02_CLOUD_PROVIDER {"public_search_calls": 1, "private_search_calls": 0, "private_followup_fields": 0}')
+        from int02_quote_fixture import QUOTE_PROMPT
+        completed = []
+        # Public search is active locally. A valid private-free query and an
+        # independently admitted registry invocation must reach the service.
+        search = self.prepared("Search for penguin habitats.")
+        args = {"query": QUERY, "topic": "general", "time_range": "none"}
+        with provider_turn(search), admitted_tools(provider_tool_scope("local", search, ["web_search"])):
+            result = tool_registry.execute_tool("web_search", json.dumps(args))
+            self.assertTrue(result["success"])
+            self.assertTrue(admission.eligible_public_service_result("web_search", result))
+            self.assertEqual(self.calls[0][1]["query"], QUERY)
+        self.assertEqual([name for name, _ in self.calls], ["tavily.search"])
+        self.calls.clear()
+
+        for prompt in ("Search for penguin habitats.", "What is the weather in Sydney?"):
+            blocked_sdk = mock.Mock()
+            auth = self.cloud_fixture("/cloud " + prompt)
+            with provider_turn(auth), self.assertRaises(cloud_export.CloudExportDenied):
+                cloud_export.issue_cloud_export_grant(auth, prompt, purpose="explicit_cloud_request",
+                                                      backend_client=blocked_sdk)
+            blocked_sdk.responses.create.assert_not_called()
+            self.assertEqual(self.calls, [])
+
+        private_args = dict(args, query=PRIVATE[4])
+        for tool, effects in ((None, 1), (("web_search", args), 0), (("web_search", private_args), 0),
+                              (("get_weather", {"location": "Sydney"}), 0)):
+            with self.subTest(tool=tool):
+                sdk_calls = []
+                def create(**request):
+                    sdk_calls.append(copy.deepcopy(request))
+                    return self.quote_sdk_response(request, len(sdk_calls), tool=tool)
+                client = types.SimpleNamespace(responses=types.SimpleNamespace(create=create))
+                auth = self.cloud_fixture("/cloud " + QUOTE_PROMPT)
+                grant = cloud_export.issue_cloud_export_grant(auth, QUOTE_PROMPT,
+                    purpose="explicit_cloud_request", backend_client=client)
+                initial = cloud_export.admit_cloud_initial(grant, QUOTE_PROMPT)
+                with provider_turn(auth), mock.patch.object(self, "extract", side_effect=self.quote_extract):
+                    def invoke():
+                        return openai_provider.get_response(client, QUOTE_PROMPT, initial.payload["instructions"],
+                            core_answer_contract=auth.runtime, cloud_export=grant)
+                    if effects:
+                        answer, identity, _ = invoke()
+                        self.assertIn("Coastal sites provide penguin habitat.", answer)
+                        self.assertEqual(identity, "recorded-selection")
+                    else:
+                        with self.assertRaises(cloud_export.CloudExportDenied):
+                            invoke()
+                self.assertEqual([name for name, _ in self.calls], ["tavily.extract"] if effects else [])
+                self.assertEqual(len(sdk_calls), 2 if effects else 1)
+                self.assertNotIn(PRIVATE[4], json.dumps(sdk_calls))
+                completed.append({"tool": tool[0] if tool else "web_read", "recorded_sinks": len(self.calls),
+                                  "sdk": len(sdk_calls)})
+                self.calls.clear()
+        print("SEC02_CLOUD_PROVIDER " + json.dumps(completed))
 
     def test_17_service_errors_do_not_echo_rejected_or_upstream_payloads(self):
         with provider_turn(self.prepared('Search for penguin habitats.')), mock.patch.object(self, 'search', side_effect=ValueError(PRIVATE[0])):

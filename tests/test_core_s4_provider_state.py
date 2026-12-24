@@ -24,7 +24,7 @@ from core.conversation_state import append_visible_turn_to_model_history
 from research.research_delivery import append_research_delivery_to_model_history
 from ai import openai_provider
 from tools.tool_registry import CLOUD_TOOLS
-from test_core_s1_authority_handoff import Core, Local, Cloud, app, contract
+from test_core_s1_authority_handoff import Core, Local, app, contract
 from core.authority_handoff import seal_prepared_turn
 
 
@@ -39,13 +39,20 @@ class FakeSDK:
 
     def create(self, **payload):
         self.calls.append(payload)
+        text = f"Cloud response {len(self.calls)}"
         return SimpleNamespace(
-            output=[], output_text=f"Cloud response {len(self.calls)}",
+            output=[SimpleNamespace(
+                type="message", id=f"message_{len(self.calls)}", role="assistant", status="completed",
+                content=[SimpleNamespace(type="output_text", text=text, annotations=[])],
+            )], output_text=text, status="completed",
+            previous_response_id=payload.get("previous_response_id"),
             id=f"resp_{len(self.calls)}",
         )
 
 
-def invoke_cloud(sdk, auth, prompt, *, old=None, owner='one'):
+def invoke_cloud(sdk, prompt, *, old=None, owner='one'):
+    from int02_quote_fixture import prepared_authority
+    auth = prepared_authority('/cloud ' + prompt)
     return router.route_message(
         {"module": Local(), "client": object()},
         {"module": openai_provider, "client": sdk},
@@ -55,128 +62,134 @@ def invoke_cloud(sdk, auth, prompt, *, old=None, owner='one'):
     )
 
 
+def instruction_sdk(count=1):
+    from test_core_int02a_instruction_application import THREE, completed_candidate
+    from test_core_int02_cloud_tool_completion import SDK
+    return SDK(*(completed_candidate(THREE) for _ in range(count)))
+
+
+def stateless_instruction(sdk, *, old=None, owner='one'):
+    before = len(sdk.calls)
+    result = invoke_cloud(sdk, 'Explain recursion.', old=old, owner=owner)
+    assert result.status == 'answered' and result.provider_kind == 'cloud'
+    assert 'recurs' in result.answer.lower() and '6' in result.answer
+    assert result.cloud_state is None and len(sdk.calls) == before + 1
+    packet = sdk.calls[-1]
+    assert packet['input'] == 'Explain recursion.'
+    assert packet['previous_response_id'] is None and packet['store'] is False
+    assert packet['tools'] == [] and packet['tool_choice'] == 'none'
+    assert 'PRIVATE' not in str(packet)
+    return result
+
+
 def run():
+    from int02_quote_fixture import prepared_authority
+    from tools.tool_admission import provider_turn
     tests = 0
     auth = authority()
-    sdk = FakeSDK()
-    first = invoke_cloud(sdk, auth, 'Tell me about nebulae.')
-    assert first.status == 'answered' and first.provider_kind == 'cloud'
-    assert first.answer == 'Cloud response 1'
-    assert isinstance(first.cloud_state, CloudContinuation)
-    assert first.cloud_state.response_id == 'resp_1'
-    assert sdk.calls[0]['previous_response_id'] is None
-    assert 'PRIVATE' not in str(sdk.calls[0])
+    sdk = instruction_sdk(14)
+    first = stateless_instruction(sdk)
     tests += 1
 
-    second = invoke_cloud(sdk, auth, 'Can you elaborate?', old=first.cloud_state)
-    assert sdk.calls[1]['previous_response_id'] == 'resp_1'
-    assert second.cloud_state.depth == 2 and second.cloud_state.response_id == 'resp_2'
-    assert 'PRIVATE' not in str(sdk.calls[1])
+    # Exercise S4 lineage rules with process-issued historical handles even
+    # though neither supported cloud profile retains remote conversation state.
+    model = openai_provider.MODEL
+    legacy = make_cloud_continuation('legacy_opaque', owner_id='one', model_id=model,
+                                     backend_client=sdk)
+    def eligible(state, *, owner='one', client=sdk):
+        return eligible_cloud_continuation(state, owner_id=owner, model_id=model,
+                                           backend_client=client)
+    assert eligible(legacy) is legacy
+    second = stateless_instruction(sdk, old=legacy)
+    assert second.answer == first.answer
     tests += 1
 
-    # A grant is also tied to the actual provider client at SDK ingress.
+    prompt = 'Explain recursion.'
+    export_auth = prepared_authority('/cloud ' + prompt)
     grant_for_client = issue_cloud_export_grant(
-        auth, 'Bound client', purpose='explicit_cloud_request',
-        owner_id='one', model_id=openai_provider.MODEL, backend_client=sdk,
+        export_auth, prompt, purpose='explicit_cloud_request',
+        owner_id='one', model_id=model, backend_client=sdk,
     )
-    safe_instruction = admit_cloud_initial(grant_for_client, 'Bound client').payload['instructions']
-    other_sdk = FakeSDK()
+    safe_instruction = admit_cloud_initial(grant_for_client, prompt).payload['instructions']
+    other_sdk = instruction_sdk()
     try:
-        openai_provider.get_response(
-            other_sdk, 'Bound client', safe_instruction,
-            core_answer_contract=auth.runtime, cloud_export=grant_for_client,
-        )
+        with provider_turn(export_auth, state_owner_id='one'):
+            openai_provider.get_response(other_sdk, prompt, safe_instruction,
+                core_answer_contract=export_auth.runtime, cloud_export=grant_for_client)
     except CloudExportDenied:
         assert not other_sdk.calls
     else:
         raise AssertionError('Foreign SDK client accepted an issued grant')
     tests += 1
 
-    # No raw response ID, Python list, local model object or unowned handle is egress authority.
     for state in ('resp_2', [{'role': 'assistant', 'content': 'PRIVATE'}],
                   {'state': 'resp_2'}, ['PRIVATE']):
-        result = invoke_cloud(sdk, auth, 'Independent question', old=state)
-        assert sdk.calls[-1]['previous_response_id'] is None
-        assert isinstance(result.cloud_state, CloudContinuation)
+        assert eligible(state) is None
+        stateless_instruction(sdk, old=state)
     tests += 1
 
-    # Same session and model are insufficient if the cloud SDK client changes.
-    another_sdk = FakeSDK()
-    switched = invoke_cloud(another_sdk, auth, 'Changed backend client', old=first.cloud_state)
-    assert another_sdk.calls[0]['previous_response_id'] is None
-    assert switched.cloud_state._backend_client is another_sdk
-    assert eligible_cloud_continuation(
-        first.cloud_state, owner_id='one', model_id=openai_provider.MODEL,
-        backend_client=another_sdk,
-    ) is None
+    assert eligible(legacy, client=other_sdk) is None
+    stateless_instruction(other_sdk, old=legacy)
     tests += 1
 
-    foreign = invoke_cloud(sdk, auth, 'Other session', old=first.cloud_state, owner='two')
-    assert sdk.calls[-1]['previous_response_id'] is None
-    assert foreign.cloud_state.owner_id == 'two'
+    assert eligible(legacy, owner='two') is None
+    stateless_instruction(sdk, old=legacy, owner='two')
     tests += 1
 
-    # Response-handle lineage must match the underlying model identity.
-    wrong_model = replace(first.cloud_state, model_id='different-model')
-    invoke_cloud(sdk, auth, 'Different model', old=wrong_model)
-    assert sdk.calls[-1]['previous_response_id'] is None
+    wrong_model = replace(legacy, model_id='different-model')
+    assert eligible(wrong_model) is None
+    stateless_instruction(sdk, old=wrong_model)
     tests += 1
 
-    expired = replace(first.cloud_state, created_at=first.cloud_state.created_at - 601)
-    invoke_cloud(sdk, auth, 'Expired response', old=expired)
-    assert sdk.calls[-1]['previous_response_id'] is None
-    assert eligible_cloud_continuation(expired, owner_id='one', model_id=openai_provider.MODEL) is None
+    expired = replace(legacy, created_at=legacy.created_at - 601)
+    assert eligible(expired) is None
+    stateless_instruction(sdk, old=expired)
     tests += 1
 
-    forged = CloudContinuation('resp_forged', 'one', openai_provider.MODEL, 0., 1)
-    assert eligible_cloud_continuation(forged, owner_id='one', model_id=openai_provider.MODEL) is None
-    invoke_cloud(sdk, auth, 'Forged handle', old=forged)
-    assert sdk.calls[-1]['previous_response_id'] is None
+    forged = CloudContinuation('resp_forged', 'one', model, legacy.created_at, 1)
+    assert eligible(forged) is None
+    stateless_instruction(sdk, old=forged)
     tests += 1
 
-    # Chain is bounded even while a single session remains active.
-    cursor = first.cloud_state
-    for _ in range(3):
-        cursor = invoke_cloud(sdk, auth, 'Cloud continuation', old=cursor).cloud_state
-    assert cursor.depth == 4
-    invoke_cloud(sdk, auth, 'New bounded chain', old=cursor)
-    assert sdk.calls[-1]['previous_response_id'] is None
+    cursor = legacy
+    for depth in range(2, 5):
+        cursor = make_cloud_continuation(f'legacy_{depth}', owner_id='one', model_id=model,
+                                         backend_client=sdk, predecessor=cursor)
+        assert cursor.depth == depth
+    assert eligible(cursor) is None
+    stateless_instruction(sdk, old=cursor)
     tests += 1
 
-    # There is no process-restorable authority in a raw saved handle.
-    assert make_cloud_continuation('resp_c', owner_id=None, model_id=openai_provider.MODEL) is None
-    assert make_cloud_continuation(['not an id'], owner_id='one', model_id=openai_provider.MODEL) is None
-    assert make_cloud_continuation('bad id', owner_id='one', model_id=openai_provider.MODEL) is None
+    assert make_cloud_continuation('resp_c', owner_id=None, model_id=model) is None
+    assert make_cloud_continuation(['not an id'], owner_id='one', model_id=model) is None
+    assert make_cloud_continuation('bad id', owner_id='one', model_id=model) is None
     tests += 1
 
-    # The egress builder independently authenticates a handle against the grant.
     grant = issue_cloud_export_grant(
-        auth, 'Next cloud question', purpose='explicit_cloud_request',
-        previous_state=first.cloud_state, owner_id='one', model_id=openai_provider.MODEL,
+        export_auth, prompt, purpose='explicit_cloud_request', previous_state=legacy,
+        owner_id='one', model_id=model, backend_client=sdk,
     )
-    qualified = admit_cloud_initial(grant, 'Next cloud question', previous_state=first.cloud_state)
-    assert qualified.payload['previous_response_id'] == 'resp_1'
-    assert 'qualified_prior_cloud_response_handle' in qualified.manifest.data_classes
-    assert admit_cloud_sdk_request(grant, 'Next cloud question', qualified,
-                                   model=openai_provider.MODEL, registry_tools=CLOUD_TOOLS).payload['previous_response_id'] == 'resp_1'
-    tests += 1
+    with provider_turn(export_auth, state_owner_id='one'):
+        for supplied in (legacy, legacy.response_id):
+            admission = admit_cloud_initial(grant, prompt, previous_state=supplied)
+            assert admission.payload['previous_response_id'] is None
+            assert 'qualified_prior_cloud_response_handle' not in admission.manifest.data_classes
+            packet = admit_cloud_sdk_request(grant, prompt, admission, model=model,
+                                             registry_tools=CLOUD_TOOLS)
+            assert packet.payload['previous_response_id'] is None
+            admission.payload['previous_response_id'] = legacy.response_id
+            try:
+                admit_cloud_sdk_request(grant, prompt, admission, model=model,
+                                        registry_tools=CLOUD_TOOLS)
+            except CloudExportDenied:
+                pass
+            else:
+                raise AssertionError('Changed SDK admission accepted an old handle')
+    tests += 2
 
-    wrong = admit_cloud_initial(grant, 'Next cloud question', previous_state='resp_1')
-    assert wrong.payload['previous_response_id'] is None
+    grant.revoke()
     try:
-        admit_cloud_sdk_request(grant, 'Next cloud question', wrong,
-                                model=openai_provider.MODEL, registry_tools=CLOUD_TOOLS)
-    except CloudExportDenied:
-        pass
-    else:
-        raise AssertionError('Eligible prior handle was not required for SDK admission')
-    tests += 1
-
-    revoked = issue_cloud_export_grant(auth, 'Revoke me', purpose='explicit_cloud_request',
-                                       previous_state=first.cloud_state, owner_id='one', model_id=openai_provider.MODEL)
-    revoked.revoke()
-    try:
-        admit_cloud_initial(revoked, 'Revoke me', previous_state=first.cloud_state)
+        admit_cloud_initial(grant, prompt, previous_state=legacy)
     except CloudExportDenied:
         pass
     else:
@@ -226,7 +239,7 @@ def run():
 
     # Safety replacements can rewrite a local visible history, but must discard
     # opaque cloud IDs rather than pretend to edit remote stored content.
-    assert replace_visible_answer_in_history(first.cloud_state, 'raw', 'safe') is None
+    assert replace_visible_answer_in_history(legacy, 'raw', 'safe') is None
     sample = [{'role':'assistant','content':'raw'}]
     assert replace_visible_answer_in_history(sample, 'raw', 'safe')[0]['content'] == 'safe'
     tests += 1
@@ -237,37 +250,48 @@ def run():
          mock.patch.object(service, 'build_user_preference_recall_response', return_value=None), \
          mock.patch.object(service, 'record_conversation_turn'), \
          mock.patch.object(service, 'record_chat_turn'):
-        local, cloud = Local(), Cloud()
-        application = app(Core(contract=contract()), local, cloud)
-        r = application.submit_text('/cloud One explicit cloud turn')
-        assert r.status == 'answered' and isinstance(application.cloud_state, CloudContinuation)
-        assert application.local_state[-1]['content'] == 'Cloud reply.'
-        assert application.local_state[-2]['content'] == '/cloud One explicit cloud turn'
+        from core.orchestrator import MaironCore
+        core = MaironCore()
+        local = Local()
+        application = app(core, local)
+        app_sdk = instruction_sdk(2)
+        application.cloud_ai = {'module': openai_provider, 'client': app_sdk}
+        explicit = '/cloud Explain recursion.'
+        r = application.submit_text(explicit)
+        assert r.status == 'answered' and len(app_sdk.calls) == 1
+        assert 'recurs' in r.answer.lower() and '6' in r.answer
+        assert application.cloud_state is None
+        assert application.local_state[-1]['content'] == r.answer
+        assert application.local_state[-2]['content'] == explicit
         tests += 1
 
-        application.submit_text('A local continuation')
+        application.cloud_state = legacy
+        local_reply = application.submit_text('A local continuation')
+        assert local_reply.answer == 'A grounded reply.' and len(app_sdk.calls) == 1
         local_input = local.calls[-1][0][3]
-        assert any(m.get('content') == 'Cloud reply.' for m in local_input)
+        assert any(m.get('content') == r.answer for m in local_input)
         assert application.cloud_state is None
         tests += 1
 
         application.core = Core(direct='Safe deterministic completion.')
-        application.cloud_state = first.cloud_state
+        application.cloud_state = legacy
         direct = application.submit_text('Deterministic Core work')
         assert direct.answer == 'Safe deterministic completion.' and application.cloud_state is None
         tests += 1
 
         # If sanitisation rewrites a cloud answer, its *remote* history can no
         # longer be presumed to equal what Mairon actually published.
-        application.core = Core(contract=contract())
+        application.core = core
+        application.cloud_state = legacy
         with mock.patch.object(service, 'sanitise_visible_response', return_value=('Safe visible reply', 'unsafe claim')):
-            safe = application.submit_text('/cloud A sensitive reply')
-        assert safe.answer == 'Safe visible reply'
-        assert application.local_state[-1]['content'] == 'Safe visible reply'
+            safe = application.submit_text(explicit)
+        assert safe.status == 'error' and 'could not be safely displayed' in safe.answer
+        assert application.local_state[-1]['content'] == safe.answer
+        assert len(app_sdk.calls) == 2 and app_sdk.calls[-1]['previous_response_id'] is None
         assert application.cloud_state is None
         tests += 1
 
-        application.cloud_state = first.cloud_state
+        application.cloud_state = legacy
         with mock.patch.object(service, 'load_chat_session', return_value={
             'session_id': 'restored-session', 'core_state': {},
             'turns': [
@@ -284,7 +308,7 @@ def run():
 
         # A proactive research delivery invalidates remote continuation and
         # remains assistant-only in local history.
-        application.cloud_state = first.cloud_state
+        application.cloud_state = legacy
         with mock.patch.object(service, 'claim_next_research_delivery', return_value={'id': 'research-id', 'topic': 'offline'}), \
              mock.patch.object(service, 'build_research_delivery_text', return_value='Verified research result'), \
              mock.patch.object(service, 'load_chat_session', return_value={'turns': []}), \
@@ -297,7 +321,7 @@ def run():
         assert application.local_state[-1]['content'] == 'Verified research result'
         tests += 1
 
-        application.cloud_state = first.cloud_state
+        application.cloud_state = legacy
         application._pending = None
         application.core = Core(contract=contract())
         application.core.reset_conversation_state = lambda: None
@@ -312,14 +336,14 @@ def run():
     tests += 1
 
     before = len(sdk.calls)
-    missing = invoke_cloud(sdk, auth, 'Can you elaborate?', old=expired)
+    missing = invoke_cloud(sdk, 'Can you elaborate?', old=expired)
     assert missing.status == 'answered' and 'restate' in missing.answer.lower()
     assert missing.cloud_state is None and len(sdk.calls) == before
     tests += 1
 
-    continuation = invoke_cloud(sdk, auth, 'Can you elaborate?', old=first.cloud_state)
-    assert continuation.cloud_state is not None and len(sdk.calls) == before + 1
-    assert sdk.calls[-1]['previous_response_id'] == 'resp_1'
+    continuation = invoke_cloud(sdk, 'Can you elaborate?', old=legacy)
+    assert continuation.status == 'answered' and 'restate' in continuation.answer.lower()
+    assert continuation.cloud_state is None and len(sdk.calls) == before
     tests += 1
 
     # The two incumbent provider result signatures have explicit, disjoint
@@ -353,8 +377,8 @@ def run():
         router.route_message(
             {'module': Local(), 'client': object()},
             {'module': BadCloudAdapter(), 'client': object()},
-            '/cloud Safe query', 'PRIVATE_APP_INSTRUCTIONS',
-            core_authority=auth, state_owner_id='one',
+            '/cloud Explain recursion.', 'PRIVATE_APP_INSTRUCTIONS',
+            core_authority=prepared_authority('/cloud Explain recursion.'), state_owner_id='one',
         )
     except CloudExportDenied as error:
         assert 'PRIVATE_' not in str(error)
@@ -367,13 +391,14 @@ def run():
     class LocalApproval:
         def get_response(self, *args, **kwargs):
             return ('', [{'role':'user','content':'asked for action'}], 'Needs approval', None)
+    from int02_quote_fixture import QUOTE_PROMPT
     local_pending = router.route_message(
-        {'module': LocalApproval(), 'client': object()}, None,
-        'A normal local request', 'local-only instructions',
-        core_authority=auth, state_owner_id='one',
-    )
+        {'module': LocalApproval(), 'client': object()},
+        {'module': openai_provider, 'client': sdk},
+        QUOTE_PROMPT, 'local-only instructions',
+        core_authority=prepared_authority(QUOTE_PROMPT), state_owner_id='one')
     assert local_pending.status == 'cloud_approval_required'
-    assert local_pending.cloud_state is None
+    assert local_pending.cloud_state is None and len(sdk.calls) == before
     tests += 1
 
     # Terminal entry point should never rebuild a cloud Responses ID by copying

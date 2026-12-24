@@ -38,6 +38,8 @@ from tools.public_url_policy import public_http_url
 from tools.tool_admission import (
     admitted_tools, current_tool_scope, provider_tool_scope, provider_turn,
 )
+from int02_quote_fixture import QUOTE_PROMPT, QUOTE_URL, prepared_authority, quote_authority
+from test_core_s1_authority_handoff import Local
 
 PRIVATE = "LOCAL_ONLY_ACCEPTANCE_357192"
 
@@ -74,16 +76,24 @@ class FakeSDK:
         self.calls.append(payload)
         if self.callback is not None:
             self.callback(len(self.calls))
+        is_call = self.first_tool is not None and len(self.calls) == 1
+        if is_call and not hasattr(self.first_tool, "status"):
+            self.first_tool.status = "completed"
+        text = f"Accepted answer {len(self.calls)}"
         return SimpleNamespace(
-            output=[self.first_tool] if self.first_tool and len(self.calls) == 1 else [],
+            output=[self.first_tool] if is_call else [SimpleNamespace(
+                type="message", id=f"message_fixture_{len(self.calls)}", role="assistant", status="completed",
+                content=[SimpleNamespace(type="output_text", text=text, annotations=[])],
+            )],
             id=f"resp_fixture_{len(self.calls)}",
-            output_text=f"Accepted answer {len(self.calls)}",
+            status="completed", previous_response_id=payload.get("previous_response_id"),
+            output_text="" if is_call else text,
         )
 
 
 def cloud_call(sdk, auth, prompt, *, prior=None, owner="acceptance"):
     return router.route_message(
-        {"module": object(), "client": object()},
+        {"module": Local(), "client": object()},
         {"module": openai_provider, "client": sdk},
         "/cloud " + prompt, "PRIVATE SYSTEM " + PRIVATE,
         local_state=[{"role": "user", "content": PRIVATE}],
@@ -120,15 +130,15 @@ class S1S4IntegrationAcceptance(unittest.TestCase):
         read.assert_not_called()
 
     def test_05_cloud_cannot_invoke_known_private_tool(self):
-        auth = prepared()
+        auth = quote_authority()
         call = SimpleNamespace(type="function_call", name="read_email",
                                arguments='{"message_id":"fixture"}', call_id="cid_1")
         sdk = FakeSDK(first_tool=call)
         with mock.patch.object(tool_registry, "read_email") as read:
-            result = cloud_call(sdk, auth, "Tell me about meteorites.")
+            with self.assertRaises(CloudExportDenied):
+                cloud_call(sdk, auth, QUOTE_PROMPT)
         read.assert_not_called()
-        self.assertEqual(result.answer, "Accepted answer 2")
-        self.assertFalse(json.loads(sdk.calls[1]["input"][0]["output"])["success"])
+        self.assertEqual(len(sdk.calls), 1)
 
     def test_06_valid_via_array_reaches_route_adapter(self):
         with mock.patch.object(tool_registry, "get_route", return_value={"success": True}) as route:
@@ -228,24 +238,47 @@ class S1S4IntegrationAcceptance(unittest.TestCase):
         read.assert_not_called()
 
     def test_14_public_web_read_positive_path_survives(self):
-        with mock.patch.object(tool_registry, "web_read", return_value={"success": True}) as read:
-            with admitted_tools(provider_tool_scope("cloud", prepared(), ["web_read"])):
-                answer = tool_registry.execute_tool(
-                    "web_read", {"url": "https://example.org/search?q=weather", "focus": "weather"})
-        self.assertTrue(answer["success"])
-        read.assert_called_once()
+        from test_core_sec02_external_data import ExternalDataTests
+        fixture = ExternalDataTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        url = "https://example.org/search?q=weather"
+        fixture.search_rows = [{"title": "Weather", "url": url, "content": "Public weather."}]
+        auth = prepared_authority("Search the public web for weather.")
+        with provider_turn(auth), admitted_tools(provider_tool_scope("local", auth, ["web_search", "web_read"])):
+            result = tool_registry.execute_tool("web_search", {"query": "weather", "topic": "general", "time_range": "none"})
+            self.assertTrue(result["success"])
+            answer = tool_registry.execute_tool("web_read", {"url": url, "focus": "weather"})
+        self.assertTrue(answer["success"], answer)
+        self.assertEqual([name for name, _ in fixture.calls], ["tavily.search", "tavily.extract"])
+        self.assertEqual(fixture.calls[-1][1]["urls"], url)
+        self.assertEqual(fixture.calls[-1][1]["query"], "weather")
+        call = SimpleNamespace(type="function_call", name="web_read", call_id="public_call",
+                               arguments=json.dumps({"url": url, "focus": "weather"}))
+        sdk = FakeSDK(first_tool=call)
+        with self.assertRaises(CloudExportDenied):
+            cloud_call(sdk, quote_authority(), QUOTE_PROMPT)
+        self.assertEqual(len(sdk.calls), 1)
+        self.assertEqual(len(fixture.calls), 2)
 
     def test_15_private_url_in_public_tool_result_blocks_followup(self):
-        call = SimpleNamespace(type="function_call", name="web_search",
-                               arguments='{"query":"weather","topic":"general","time_range":"none"}',
-                               call_id="public_call")
-        sdk = FakeSDK(first_tool=call)
         result = {"success": True, "query": "weather", "results": [
             {"title": "Unsafe URL", "url": "http://127.0.0.1/private", "content": "text"}]}
-        with mock.patch.object(tool_registry, "web_search", return_value=result):
+        with self.assertRaises(CloudExportDenied):
+            project_cloud_tool_result("web_search", result)
+        from tools import web_tools
+        call = SimpleNamespace(type="function_call", name="web_read", status="completed",
+                               arguments=json.dumps({"url": QUOTE_URL, "focus": ""}), call_id="public_call")
+        sdk = FakeSDK(first_tool=call)
+        extract = mock.Mock(return_value={"results": [
+            {"url": result["results"][0]["url"], "raw_content": "Synthetic penguin habitat."}]})
+        with mock.patch.object(web_tools, "create_client", return_value=SimpleNamespace(extract=extract)):
             with self.assertRaises(CloudExportDenied):
-                cloud_call(sdk, prepared(), "Explain weather fronts.")
+                cloud_call(sdk, quote_authority(), QUOTE_PROMPT)
+        self.assertEqual(extract.call_args.kwargs["urls"], QUOTE_URL)
+        extract.assert_called_once()
         self.assertEqual(len(sdk.calls), 1)
+        self.assertNotIn("127.0.0.1", json.dumps(sdk.calls))
 
     def test_16_public_search_projection_sends_no_unknown_metadata(self):
         call = SimpleNamespace(type="function_call", name="web_search",
@@ -255,54 +288,104 @@ class S1S4IntegrationAcceptance(unittest.TestCase):
         result = {"success": True, "query": "weather", "results": [
             {"title": "Weather", "url": "https://example.org/page?q=weather",
              "content": "Public information", "private": PRIVATE}], "metadata": PRIVATE}
-        with mock.patch.object(tool_registry, "web_search", return_value=result):
-            answer = cloud_call(sdk, prepared(), "Explain weather fronts.")
-        self.assertEqual(answer.answer, "Accepted answer 2")
-        self.assertEqual(len(sdk.calls), 2)
-        output = sdk.calls[1]["input"][0]["output"]
+        output = project_cloud_tool_result("web_search", result)
         self.assertNotIn(PRIVATE, output)
         self.assertEqual(json.loads(output)["results"][0]["url"], "https://example.org/page")
+        with mock.patch.object(tool_registry, "web_search") as search, self.assertRaises(CloudExportDenied):
+            cloud_call(sdk, quote_authority(), QUOTE_PROMPT)
+        search.assert_not_called()
+        self.assertEqual(len(sdk.calls), 1)
+        from test_core_int02_cloud_tool_completion import SDK, response, function, select_first
+        from tools import web_tools
+        sdk = SDK(response(calls=[function()]), select_first)
+        article = "The weather affects each penguin habitat."
+        read = mock.Mock(return_value={"results": [{"url": QUOTE_URL, "raw_content": article,
+                         "private": PRIVATE}], "metadata": PRIVATE})
+        with mock.patch.object(web_tools, "create_client", return_value=SimpleNamespace(extract=read)):
+            outcome = cloud_call(sdk, quote_authority(), QUOTE_PROMPT)
+        self.assertIn("\n" + article + "\n", outcome.answer)
+        read.assert_called_once()
+        self.assertEqual(len(sdk.calls), 2)
+        self.assertNotIn(PRIVATE, json.dumps(sdk.calls))
+        self.assertEqual(json.loads(sdk.calls[1]["input"][1]["output"])["source_url"], QUOTE_URL)
 
     def test_17_revocation_between_sdk_requests_prevents_followup(self):
-        call = SimpleNamespace(type="function_call", name="web_search",
-                               arguments='{"query":"weather","topic":"general","time_range":"none"}',
+        call = SimpleNamespace(type="function_call", name="web_read",
+                               arguments=json.dumps({"url": QUOTE_URL, "focus": ""}),
                                call_id="public_call")
         sdk = FakeSDK(first_tool=call)
-        grant = issue_cloud_export_grant(prepared(), "Tell me about clouds.", purpose="explicit_cloud_request",
+        auth = quote_authority()
+        grant = issue_cloud_export_grant(auth, QUOTE_PROMPT, purpose="explicit_cloud_request",
                                          backend_client=sdk)
         sdk.callback = lambda n: grant.revoke() if n == 1 else None
-        initial = admit_cloud_initial(grant, "Tell me about clouds.")
-        with mock.patch.object(tool_registry, "web_search", return_value={"success": False}):
-            with provider_turn(prepared()):
+        initial = admit_cloud_initial(grant, QUOTE_PROMPT)
+        with mock.patch.object(tool_registry, "web_read") as read:
+            with provider_turn(auth):
                 with self.assertRaises(CloudExportDenied):
                     openai_provider.get_response(
-                        sdk, "Tell me about clouds.", initial.payload["instructions"],
-                        core_answer_contract=prepared().runtime, cloud_export=grant,
+                        sdk, QUOTE_PROMPT, initial.payload["instructions"],
+                        core_answer_contract=auth.runtime, cloud_export=grant,
                     )
+        read.assert_not_called()
         self.assertEqual(len(sdk.calls), 1)
 
-    def test_18_cloud_client_change_drops_old_handle(self):
-        first_sdk = FakeSDK()
-        first = cloud_call(first_sdk, prepared(), "Explain meteorites.")
-        second_sdk = FakeSDK()
-        second = cloud_call(second_sdk, prepared(), "Describe comets.", prior=first.cloud_state)
-        self.assertIsNone(second_sdk.calls[0]["previous_response_id"])
-        self.assertIsNotNone(second.cloud_state)
+        # The original three-distinct-authority setup is a separate forgery
+        # negative: it must fail before the SDK or revocation callback runs.
+        other_sdk = FakeSDK(first_tool=call)
+        mismatched = issue_cloud_export_grant(auth, QUOTE_PROMPT,
+            purpose="explicit_cloud_request", backend_client=other_sdk)
+        initial = admit_cloud_initial(mismatched, QUOTE_PROMPT)
+        with provider_turn(prepared()), self.assertRaises(CloudExportDenied):
+            openai_provider.get_response(other_sdk, QUOTE_PROMPT, initial.payload["instructions"],
+                core_answer_contract=prepared().runtime, cloud_export=mismatched)
+        self.assertEqual(other_sdk.calls, [])
 
-    def test_19_adjacent_cloud_turn_reuses_eligible_handle(self):
-        sdk = FakeSDK()
-        first = cloud_call(sdk, prepared(), "Explain meteorites.")
-        second = cloud_call(sdk, prepared(), "What about comets?", prior=first.cloud_state)
-        self.assertEqual(sdk.calls[1]["previous_response_id"], "resp_fixture_1")
-        self.assertEqual(second.cloud_state.depth, 2)
+    def test_18_cloud_client_change_drops_old_handle(self):
+        from test_core_s4_provider_state import instruction_sdk
+        from core.provider_state import make_cloud_continuation
+        first_sdk = instruction_sdk()
+        prompt = "Explain recursion."
+        first = cloud_call(first_sdk, prepared_authority("/cloud " + prompt), prompt)
+        self.assertIsNone(first.cloud_state)
+        old = make_cloud_continuation("opaque_old_state", owner_id="acceptance",
+                                      model_id=openai_provider.MODEL, backend_client=first_sdk)
+        self.assertIsNotNone(old)
+        second_sdk = instruction_sdk()
+        second = cloud_call(second_sdk, prepared_authority("/cloud " + prompt), prompt, prior=old)
+        self.assertIsNone(second_sdk.calls[0]["previous_response_id"])
+        self.assertIsNone(second.cloud_state)
+        self.assertEqual(first.answer, second.answer)
+        self.assertIn("recurs", second.answer.lower())
+
+    def test_19_adjacent_cloud_turns_are_independent(self):
+        from test_core_s4_provider_state import instruction_sdk
+        from core.provider_state import make_cloud_continuation
+        sdk = instruction_sdk(2)
+        prompt = "Explain recursion."
+        first = cloud_call(sdk, prepared_authority("/cloud " + prompt), prompt)
+        legacy = make_cloud_continuation("opaque", owner_id="acceptance",
+                                         model_id=openai_provider.MODEL, backend_client=sdk)
+        self.assertIs(eligible_cloud_continuation(legacy, owner_id="acceptance",
+            model_id=openai_provider.MODEL, backend_client=sdk), legacy)
+        second = cloud_call(sdk, prepared_authority("/cloud " + prompt), prompt, prior=legacy)
+        self.assertEqual(second.answer, first.answer)
+        self.assertIsNone(second.cloud_state)
+        self.assertEqual(len(sdk.calls), 2)
+        self.assertTrue(all(call["store"] is False and call["previous_response_id"] is None for call in sdk.calls))
+        follow = "Can you elaborate?"
+        clarify = cloud_call(sdk, prepared_authority("/cloud " + follow), follow, prior=legacy)
+        self.assertIn("restate", clarify.answer.lower())
+        self.assertEqual(len(sdk.calls), 2)
 
     def test_20_restored_local_history_never_enters_cloud_sdk(self):
-        sdk = FakeSDK()
-        result = cloud_call(sdk, prepared(), "Describe stars.",
+        from test_core_s4_provider_state import instruction_sdk
+        sdk = instruction_sdk()
+        result = cloud_call(sdk, prepared_authority("/cloud Explain recursion."), "Explain recursion.",
                             prior=[{"role": "user", "content": PRIVATE}])
         self.assertIsNone(sdk.calls[0]["previous_response_id"])
         self.assertNotIn(PRIVATE, json.dumps(sdk.calls[0]))
-        self.assertIsNotNone(result.cloud_state)
+        self.assertIsNone(result.cloud_state)
+        self.assertIn("recurs", result.answer.lower())
 
     def test_21_injected_late_system_messages_do_not_survive(self):
         history = [

@@ -47,6 +47,7 @@ from core.response_timer import (
     ResponseTimer,
 )
 from core.router import (
+    parse_cloud_command,
     approve_cloud_escalation,
     approve_pending_action,
     decline_cloud_escalation,
@@ -994,7 +995,7 @@ class MaironApplication:
 
         try:
             preference_result = (
-                capture_user_preference(
+                None if parse_cloud_command(text)[0] else capture_user_preference(
                     user_text=text,
                     previous_assistant_text=(
                         self.last_assistant_answer
@@ -1044,7 +1045,7 @@ class MaironApplication:
 
         try:
             preference_answer = (
-                build_user_preference_recall_response(
+                None if parse_cloud_command(text)[0] else build_user_preference_recall_response(
                     user_text=text,
                     user_name=self.user_name,
                 )
@@ -1079,7 +1080,7 @@ class MaironApplication:
         # --------------------------------------------------
 
         with preparing(self.workflow_state, self.session_id, text):
-            preparation = prepare_core_turn(self.core, text)
+            preparation = prepare_core_turn(self.core, text, cloud_available=self.cloud_ai is not None)
         if preparation.status == "unavailable":
             self._emit_event("[Core] Preparation unavailable; provider continuation blocked.")
             return self._finalize_error(
@@ -1544,6 +1545,7 @@ class MaironApplication:
                             core_authority=pending.core_authority,
                             state_owner_id=self.session_id,
                             workflow_state=getattr(self, 'workflow_state', None),
+                            local_ai=self.local_ai,
                         )
                     )
 
@@ -1768,6 +1770,9 @@ class MaironApplication:
         agent_action: Optional[str] = None,
         action_confirmed: bool = False,
     ) -> ApplicationTurn:
+        if getattr(result, "provider_kind", None) == "local_fallback":
+            model_used = self.local_model_name
+            self._emit_event("[Router] " + str(result.reason))
         answer = str(
             getattr(
                 result,
@@ -1799,6 +1804,7 @@ class MaironApplication:
             agent_action=agent_action,
             action_confirmed=action_confirmed,
             provider_kind=getattr(result, "provider_kind", None),
+            candidate_result=result if getattr(result, "provider_kind", None) in {"local_instruction", "cloud"} else None,
             history_projection=getattr(result, "history_projection", None),
         )
 
@@ -1959,12 +1965,20 @@ class MaironApplication:
         action_confirmed: bool = False,
         provider_kind: Optional[str] = None,
         history_projection=None,
+        candidate_result=None,
     ) -> ApplicationTurn:
         safe_answer, violation = sanitise_visible_response(
             user_text,
             answer,
             action_confirmed=action_confirmed,
         )
+        if candidate_result is not None:
+            from core.candidate_presentation import check_candidate_presentation
+            safe_answer, rejected = check_candidate_presentation(
+                candidate_result, user_text, self.session_id, safe_answer)
+            if rejected:
+                violation = rejected
+                status = "error"
         if violation:
             self._emit_event("[Safety] Rejected unsafe final answer: " + violation)
             self.local_state = replace_visible_answer_in_history(
@@ -1980,7 +1994,7 @@ class MaironApplication:
             answer = safe_answer
             self.cloud_state = None
 
-        if status == "answered" and provider_kind == "cloud":
+        if provider_kind in {"cloud", "local_instruction"}:
             # Project only the final, sanitised visible exchange into local
             # conversation. No model/tool invocation or historical replay.
             self.local_state = append_visible_turn_to_model_history(

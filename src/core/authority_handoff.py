@@ -25,12 +25,14 @@ class PreparationOutcome:
     possible_prior_effect: bool = False
 
 
-def prepare_core_turn(core: Any, user_text: str) -> PreparationOutcome:
+def prepare_core_turn(core: Any, user_text: str, *, cloud_available: bool = True) -> PreparationOutcome:
     """Never substitute a model route for failed Core preparation.
 
     Core preparation can itself invoke workflows. A thrown exception does not
     prove a workflow was never started, so any failure is potentially uncertain.
     """
+    from core.routing_envelope import optional_cloud_available
+    token = optional_cloud_available.set(cloud_available is True)
     try:
         decision = core.prepare_turn(user_text)
     except Exception:
@@ -38,6 +40,8 @@ def prepare_core_turn(core: Any, user_text: str) -> PreparationOutcome:
             status="unavailable", stage="core_preparation",
             possible_prior_effect=True,
         )
+    finally:
+        optional_cloud_available.reset(token)
     if decision is None or getattr(decision, "turn", None) is None or getattr(
         decision, "epistemic_route", None
     ) is None:
@@ -72,23 +76,14 @@ class PreparedAuthority:
 
     def require_cloud(self) -> None:
         _require_typed_authority(self)
-        r = self.runtime
-        # Cloud presently lacks the local provider's specialised enforcers.
-        # These requirements must not be relaxed to mere prompt instructions.
-        if (
-            self.verification_required
-            or self.private_data_required
-            or self.live_data_required
-            or bool(r.required_claims)
-            or bool(r.verified_evidence_claims)
-            or bool(r.metadata)
-            or r.epistemic_mode not in {
-                "conversation", "classify_then_verify", "subjective",
-            }
-        ):
+        try:
+            from core.cloud_obligations import require_compatible
+            require_compatible(self)
+        except Exception:
             raise CoreAuthorityUnavailable(
-                "The cloud provider cannot satisfy this turn's required Core obligations."
-            )
+                "The cloud provider cannot enforce this turn's mandatory Core obligations."
+            ) from None
+
 
 
 def _require_typed_authority(authority: Any) -> None:
@@ -134,6 +129,8 @@ def seal_prepared_turn(decision: Any) -> PreparedAuthority:
         turn=turn,
     )
     _require_typed_authority(authority)
+    from core.cloud_obligations import register_seal
+    register_seal(authority, route)
     return authority
 
 

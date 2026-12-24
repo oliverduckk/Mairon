@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.provider_state import (
-    bounded_local_history, eligible_cloud_continuation, make_cloud_continuation,
+    bounded_local_history,
     adapt_cloud_provider_reply, adapt_local_provider_reply,
     requires_prior_cloud_context,
 )
@@ -38,26 +38,17 @@ class RouteResult:
     action_outcome: str | None = None
     history_projection: Any = None
     _resolved: Any = None
+    quote_fulfilment: Any = None
+    instruction_fulfilment: Any = None
+    publication_grant: Any = None
 
 
 def parse_cloud_command(
     user_input
 ):
-    if user_input.lower() == "/cloud":
-        return True, ""
-
-    if user_input.lower().startswith(
-        "/cloud "
-    ):
-        return (
-            True,
-            user_input[7:].strip()
-        )
-
-    return (
-        False,
-        user_input
-    )
+    from core.routing_envelope import routing_envelope
+    envelope = routing_envelope(user_input)
+    return envelope.purpose == "explicit_cloud_request", envelope.task_text
 
 
 def assess_cloud_complexity(
@@ -222,23 +213,41 @@ def cloud_authority_supported(core_authority: PreparedAuthority) -> bool:
         return False
 
 
+def _local_instruction_result(authority, prompt, state, raw_reply, allow_escalation):
+    """Discard draft history. Publish only the verified local computation."""
+    from core.cloud_obligations import require_compatible
+    from core.instructional_answer import finish_instruction
+    decision = require_compatible(authority, prompt)
+    answer, _, escalation, action = adapt_local_provider_reply(raw_reply)
+    if action is not None:
+        raise ValueError("An instructional answer cannot propose effects.")
+    if escalation:
+        if not allow_escalation or answer is not None:
+            raise ValueError("Unexpected instructional escalation.")
+        return RouteResult(status="cloud_approval_required", pending_prompt=prompt,
+                           reason="Additional reasoning was requested for this explanation.",
+                           local_state=bounded_local_history(state), core_authority=authority)
+    proof = finish_instruction(decision.request, answer, authority)
+    return RouteResult(status="answered", answer=proof.answer, provider_kind="local_instruction",
+                       local_state=bounded_local_history(state), core_authority=authority,
+                       instruction_fulfilment=proof)
+
+
 def _cloud_model_id(cloud_ai) -> str:
     module = cloud_ai.get("module") if isinstance(cloud_ai, dict) else None
     return str(getattr(module, "MODEL", "gpt-5.6-luna"))
 
 
-def _qualified_cloud_state(cloud_ai, state, owner_id):
-    return eligible_cloud_continuation(
-        state, owner_id=owner_id, model_id=_cloud_model_id(cloud_ai),
-        backend_client=cloud_ai.get("client"),
-    )
-
-
-def _state_after_cloud(cloud_ai, response_id, owner_id, predecessor):
-    return make_cloud_continuation(
-        response_id, owner_id=owner_id,
-        model_id=_cloud_model_id(cloud_ai), predecessor=predecessor,
-        backend_client=cloud_ai.get("client"),
+def _request_cloud_restatement(authority, local_state):
+    from core.cloud_obligations import claim_provider_continuation
+    claim_provider_continuation(authority)
+    return RouteResult(
+        status="answered",
+        answer=(
+            "I can't safely resume earlier context in cloud processing. "
+            "Please restate the relevant details after /cloud."
+        ),
+        local_state=local_state, cloud_state=None, core_authority=authority,
     )
 
 
@@ -269,6 +278,16 @@ def route_message(
 
     if use_cloud:
 
+        # Unsupported valid contracts may fall back; forged, changed or expired
+        # preparation must not obtain a second provider path.
+        from core.cloud_obligations import require_seal
+        try:
+            require_seal(core_authority)
+            if getattr(core_authority.turn, "raw_text", None) != user_input:
+                raise ValueError("Mismatched prepared prompt.")
+        except Exception:
+            raise CoreAuthorityUnavailable("The prepared cloud turn is no longer valid.") from None
+
         if not clean_input:
             return RouteResult(
                 status="answered",
@@ -279,17 +298,25 @@ def route_message(
                 cloud_state=cloud_state
             )
 
+        if requires_prior_cloud_context(clean_input):
+            return _request_cloud_restatement(core_authority, local_state)
+
+        if not cloud_authority_supported(core_authority):
+            print("[Router] Cloud obligations are unsupported; continuing locally with the prepared turn.")
+            result = decline_cloud_escalation(local_ai, clean_input, instructions,
+                local_state=local_state, cloud_state=None, core_authority=core_authority,
+                state_owner_id=state_owner_id, workflow_state=workflow_state)
+            result.reason = "Unsupported cloud obligations; continued locally with the same prepared authority."
+            result.provider_kind = "local_fallback"
+            return result
+
         if cloud_ai is None:
             return RouteResult(
                 status="answered",
-                answer=(
-                    "Cloud processing is not configured."
-                ),
+                answer="Cloud processing is not configured.",
                 local_state=local_state,
-                cloud_state=cloud_state
+                cloud_state=None,
             )
-
-        core_authority.require_cloud()
 
         print(
             "[AI] Using cloud: GPT-5.6 Luna"
@@ -298,17 +325,7 @@ def route_message(
         # S3: explicit /cloud grants only this prompt.  Never send the full
         # application instruction bundle, reconstructed chat, or old cloud
         # state as an unclassified history/continuation handle.
-        prior = _qualified_cloud_state(cloud_ai, cloud_state, state_owner_id)
-        if prior is None and requires_prior_cloud_context(clean_input):
-            return RouteResult(
-                status="answered",
-                answer=(
-                    "I can't safely resume earlier context in cloud processing. "
-                    "Please restate the relevant details after /cloud."
-                ),
-                local_state=local_state, cloud_state=None,
-                core_authority=core_authority,
-            )
+        prior = None  # public_exact_quote_v1 has no remote continuation
         grant = issue_cloud_export_grant(
             core_authority, clean_input, purpose="explicit_cloud_request",
             previous_state=prior, owner_id=state_owner_id,
@@ -326,18 +343,26 @@ def route_message(
                     core_answer_contract=core_authority.runtime,
                     cloud_export=grant,
                 )
-            answer, new_cloud_state = adapt_cloud_provider_reply(raw_cloud_result)
-        except Exception:
+                answer, new_cloud_state = adapt_cloud_provider_reply(raw_cloud_result)
+                if new_cloud_state is None:
+                    raise CloudExportDenied("Cloud completion lacked a response identity.")
+                answer = grant.check_completion(answer, clean_input)
+        except Exception as exc:
             # SDK exception text can echo user input or upstream payloads.
-            raise CloudExportDenied("Cloud processing failed without an eligible response.") from None
+            grant.revoke()
+            failure = CloudExportDenied("Cloud processing failed without an eligible response.")
+            if getattr(exc, "possible_prior_tool_effect", False):
+                failure = CloudExportDenied(str(failure) + " A public lookup may have completed; its final answer was not completed.")
+                failure.possible_prior_tool_effect = True
+            raise failure from None
 
         return RouteResult(
             status="answered",
             answer=answer,
             local_state=local_state,
-            cloud_state=_state_after_cloud(
-                cloud_ai, new_cloud_state, state_owner_id, prior,
-            ),
+            cloud_state=None,
+            quote_fulfilment=grant._fulfilment,
+            publication_grant=grant,
             core_authority=core_authority,
             provider_kind="cloud",
         )
@@ -378,14 +403,21 @@ def route_message(
     )
 
     with workflow_turn(workflow_state, state_owner_id, core_authority), provider_turn(core_authority, state_owner_id=state_owner_id):
+        instructional = core_authority.runtime.epistemic_mode == "bounded_instructional_explanation"
+        if instructional:
+            from core.cloud_obligations import require_compatible
+            require_compatible(core_authority, clean_input)
         raw_local_result = local_ai["module"].get_response(
             local_ai["client"],
             clean_input,
             instructions,
             bounded_local_history(local_state),
-            allow_cloud_escalation=True,
+            allow_cloud_escalation=cloud_ai is not None,
             core_answer_contract=core_authority.runtime,
         )
+        if instructional:
+            return _local_instruction_result(core_authority, clean_input, local_state, raw_local_result,
+                                             allow_escalation=cloud_ai is not None)
     answer, new_local_state, escalation_reason, pending_action = (
         adapt_local_provider_reply(raw_local_result)
     )
@@ -449,13 +481,33 @@ def approve_cloud_escalation(
     core_authority: PreparedAuthority,
     state_owner_id: str | None = None,
     workflow_state=None,
+    local_ai=None,
 ):
     if not isinstance(core_authority, PreparedAuthority):
         raise CoreAuthorityUnavailable("Trusted Core authority is unavailable.")
-    core_authority.require_cloud()
+    from core.cloud_obligations import require_seal
+    try:
+        require_seal(core_authority)
+        raw = getattr(core_authority.turn, "raw_text", None)
+        if not isinstance(raw, str) or parse_cloud_command(raw)[1] != prompt:
+            raise ValueError("Mismatched prepared prompt.")
+    except Exception:
+        raise CoreAuthorityUnavailable("The prepared cloud turn is no longer valid.") from None
+    # Approval ends the local pending workflow even if the approved cloud
+    # contract subsequently fails compatibility or the SDK fails.
     from core.workflow_continuity import WorkflowState
     if isinstance(workflow_state, WorkflowState) and workflow_state.valid(state_owner_id):
         workflow_state.clear()
+    if requires_prior_cloud_context(prompt):
+        return _request_cloud_restatement(core_authority, local_state)
+    if not cloud_authority_supported(core_authority) and local_ai is not None:
+        result = decline_cloud_escalation(local_ai, prompt, instructions,
+            local_state=local_state, cloud_state=None, core_authority=core_authority,
+            state_owner_id=state_owner_id, workflow_state=workflow_state)
+        result.reason = "Unsupported cloud obligations; continued locally with the same prepared authority."
+        result.provider_kind = "local_fallback"
+        return result
+    core_authority.require_cloud()
     if cloud_ai is None:
         return RouteResult(
             status="answered",
@@ -477,17 +529,7 @@ def approve_cloud_escalation(
 
     # Approval grants export of the pending prompt only, not its surrounding
     # private instructions, historical context, local state or saved handle.
-    prior = _qualified_cloud_state(cloud_ai, cloud_state, state_owner_id)
-    if prior is None and requires_prior_cloud_context(prompt):
-        return RouteResult(
-            status="answered",
-            answer=(
-                "I can't safely resume earlier context in cloud processing. "
-                "Please restate the relevant details after /cloud."
-            ),
-            local_state=local_state, cloud_state=None,
-            core_authority=core_authority,
-        )
+    prior = None  # public_exact_quote_v1 has no remote continuation
     grant = issue_cloud_export_grant(
         core_authority, prompt, purpose="approved_cloud_escalation",
         previous_state=prior, owner_id=state_owner_id,
@@ -505,19 +547,27 @@ def approve_cloud_escalation(
                 core_answer_contract=core_authority.runtime,
                 cloud_export=grant,
             )
-        answer, new_cloud_state = adapt_cloud_provider_reply(raw_cloud_result)
-    except Exception:
+            answer, new_cloud_state = adapt_cloud_provider_reply(raw_cloud_result)
+            if new_cloud_state is None:
+                raise CloudExportDenied("Cloud completion lacked a response identity.")
+            answer = grant.check_completion(answer, prompt)
+    except Exception as exc:
         # The cloud SDK/adapter may otherwise return sensitive request text in
         # a raw exception, subsequently shown in the application diagnostics.
-        raise CloudExportDenied("Cloud processing failed without an eligible response.") from None
+        grant.revoke()
+        failure = CloudExportDenied("Cloud processing failed without an eligible response.")
+        if getattr(exc, "possible_prior_tool_effect", False):
+            failure = CloudExportDenied(str(failure) + " A public lookup may have completed; its final answer was not completed.")
+            failure.possible_prior_tool_effect = True
+        raise failure from None
 
     return RouteResult(
         status="answered",
         answer=answer,
         local_state=local_state,
-        cloud_state=_state_after_cloud(
-            cloud_ai, new_cloud_state, state_owner_id, prior,
-        ),
+        cloud_state=None,
+        quote_fulfilment=grant._fulfilment,
+        publication_grant=grant,
         core_authority=core_authority,
         provider_kind="cloud",
     )
@@ -537,6 +587,17 @@ def decline_cloud_escalation(
     if not isinstance(core_authority, PreparedAuthority):
         raise CoreAuthorityUnavailable("Trusted Core authority is unavailable.")
     core_authority.require_local()
+    from core.cloud_obligations import claim_provider_continuation
+    try:
+        raw = core_authority.turn.raw_text
+        if prompt != parse_cloud_command(raw)[1]:
+            raise ValueError("Different pending task.")
+        marker = getattr(core_authority.turn, "_workflow_followup", None)
+        if marker is not None and (marker[0] is not workflow_state or not workflow_state.valid(state_owner_id)):
+            raise ValueError("Different pending workflow owner.")
+        claim_provider_continuation(core_authority)
+    except Exception:
+        raise CoreAuthorityUnavailable("The prepared local continuation is no longer valid.") from None
     print(
         "[Router] Cloud processing declined. "
         "Continuing locally."
@@ -550,14 +611,24 @@ def decline_cloud_escalation(
     )
 
     with workflow_turn(workflow_state, state_owner_id, core_authority), provider_turn(core_authority, state_owner_id=state_owner_id):
+        instructional = core_authority.runtime.epistemic_mode == "bounded_instructional_explanation"
+        if instructional:
+            from core.cloud_obligations import require_compatible
+            require_compatible(core_authority, prompt)
+        # Keep routing syntax inert in specialised local handlers when the
+        # stripped operand has no reviewed bounded answer plan.
+        local_prompt = raw if parse_cloud_command(raw)[0] and not instructional else prompt
         raw_local_result = local_ai["module"].get_response(
             local_ai["client"],
-            prompt,
+            local_prompt,
             instructions,
             bounded_local_history(local_state),
             allow_cloud_escalation=False,
             core_answer_contract=core_authority.runtime,
         )
+        if instructional:
+            return _local_instruction_result(core_authority, prompt, local_state, raw_local_result,
+                                             allow_escalation=False)
     answer, new_local_state, _, pending_action = adapt_local_provider_reply(raw_local_result)
 
     if pending_action:

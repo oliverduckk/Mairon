@@ -14,7 +14,7 @@ import test_core_sec01_night_authority as night
 from ai import ollama_provider as provider
 from core import workflow_continuity as workflows
 from core import router
-from core.authority_handoff import seal_prepared_turn
+from core.authority_handoff import CoreAuthorityUnavailable, seal_prepared_turn
 from research import research_jobs
 from tools import route_tools
 from tools.tool_admission import provider_turn
@@ -250,22 +250,39 @@ class WorkflowTests(unittest.TestCase):
     def test_cloud_approval_and_failure_clear_sidecar_without_export(self):
         from ai import openai_provider
         from test_core_s4_provider_state import FakeSDK
+        from int02_quote_fixture import QUOTE_PROMPT
+        from test_core_int02a_instruction_application import THREE, completed_candidate
+        from test_core_int02_cloud_tool_completion import SDK
         for failed in (False,True):
-            app=self.f.app();self.route(app)
-            sdk=FakeSDK();auth=self.e.cloud_fixture('Explain recursion.')
-            client={'client':sdk,'module':openai_provider}
-            if failed:
-                with mock.patch.object(sdk,'create',side_effect=RuntimeError('synthetic failure')):
-                    with self.assertRaises(external.cloud_export.CloudExportDenied):
-                        router.approve_cloud_escalation(client,'Explain recursion.','PRIVATE INSTRUCTIONS',
-                            local_state=app.local_state,core_authority=auth,state_owner_id=app.session_id,workflow_state=app.workflow_state)
-            else:
-                router.approve_cloud_escalation(client,'Explain recursion.','PRIVATE INSTRUCTIONS',
-                    local_state=app.local_state,core_authority=auth,state_owner_id=app.session_id,workflow_state=app.workflow_state)
-                payload=json.dumps(sdk.calls)
-                self.assertNotIn('Synthetic Home',payload);self.assertNotIn('PRIVATE INSTRUCTIONS',payload)
-                self.assertNotIn('Workflow',payload)
-            self.assertEqual(app.workflow_state.entries,{})
+            with self.subTest(sdk_failure=failed):
+                app=self.f.app();self.route(app)
+                prompt=QUOTE_PROMPT if failed else 'Explain recursion.'
+                sdk=FakeSDK() if failed else SDK(completed_candidate(THREE))
+                auth=self.e.cloud_fixture(prompt)
+                client={'client':sdk,'module':openai_provider}
+                if failed:
+                    with mock.patch.object(sdk,'create',side_effect=RuntimeError('synthetic failure')) as dispatch:
+                        with self.assertRaises(external.cloud_export.CloudExportDenied):
+                            router.approve_cloud_escalation(client,prompt,'PRIVATE INSTRUCTIONS',
+                                local_state=app.local_state,core_authority=auth,state_owner_id=app.session_id,workflow_state=app.workflow_state)
+                        dispatch.assert_called_once()
+                        payload=json.dumps(dispatch.call_args.kwargs)
+                        self.assertNotIn('Synthetic Home',payload);self.assertNotIn('PRIVATE INSTRUCTIONS',payload)
+                        self.assertNotIn('Workflow',payload)
+                else:
+                    turn=router.approve_cloud_escalation(client,prompt,'PRIVATE INSTRUCTIONS',
+                        local_state=app.local_state,core_authority=auth,state_owner_id=app.session_id,workflow_state=app.workflow_state)
+                    self.assertEqual(turn.status,'answered')
+                    self.assertIn('recurs',turn.answer.lower())
+                    self.assertIn('6',turn.answer)
+                    self.assertEqual(len(sdk.calls),1)
+                    self.assertEqual(sdk.calls[0]['tools'],[])
+                    self.assertIs(sdk.calls[0]['store'],False)
+                    self.assertIsNone(turn.cloud_state)
+                    payload=json.dumps(sdk.calls)
+                    self.assertNotIn('Synthetic Home',payload);self.assertNotIn('PRIVATE INSTRUCTIONS',payload)
+                    self.assertNotIn('Workflow',payload)
+                self.assertEqual(app.workflow_state.entries,{})
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

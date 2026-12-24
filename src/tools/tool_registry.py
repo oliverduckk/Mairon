@@ -746,6 +746,10 @@ def execute_tool(
     arguments, error = validate_tool_arguments(tool_name, arguments)
     if error is not None:
         return {"success": False, "message": error}
+    if scope.caller == "cloud":
+        from tools.tool_admission import admit_cloud_effect
+        if not admit_cloud_effect(tool_name, arguments):
+            return {"success": False, "message": "Cloud effect did not match the prepared request."}
 
     if tool_name == "get_system_info":
         return get_system_info()
