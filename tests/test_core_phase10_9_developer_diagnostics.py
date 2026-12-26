@@ -116,54 +116,54 @@ def run() -> None:
     assert 'text="⌁  Diagnostics"' in desktop_source
     assert "self._toggle_diagnostics" in desktop_source
 
-    for label in (
-        "Intent",
-        "Authority",
-        "Mode",
-        "Workflow",
-        "Model",
-        "Agent action",
-        "Status",
-        "Channel",
-        "Response",
-        "Session",
-        "RECENT EVENTS",
-    ):
-        assert f'"{label}"' in desktop_source
-
+    # The panel now renders exclusively from the typed projection.
+    projection_source = _read("diagnostic_projection.py")
+    compile(projection_source, "diagnostic_projection.py", "exec")
+    for label in ("Overview", "Last Response", "Recorded Diagnostics", "Operational events",
+                  "Local model", "Approval", "Agent at startup", "active response-ready"):
+        assert label in projection_source
     assert "self._update_turn_diagnostics(" in desktop_source
-    assert "result.diagnostics" in desktop_source
-
+    assert "result._observation" in desktop_source
     desktop_class = next(
-        node
-        for node in desktop_tree.body
-        if isinstance(node, ast.ClassDef)
-        and node.name == "MaironDesktopApp"
+        node for node in desktop_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "MaironDesktopApp"
     )
-    record_method = next(
-        node
-        for node in desktop_class.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "_record_diagnostic_event"
-    )
-    record_text = ast.get_source_segment(
-        desktop_source,
-        record_method,
-    ) or ""
-    for prefix in (
-        "[Core]",
-        "[Context]",
-        "[Grounding]",
-        "[Research]",
-        "[AI]",
-        "[Desktop Agent]",
-        "[Tool]",
-        "[Session]",
-        "[Timing]",
-    ):
-        assert prefix in record_text
-    assert "value.startswith" in record_text
-    assert "value[:180]" in record_text
+    methods = {m.name: m for m in desktop_class.body if isinstance(m, ast.FunctionDef)}
+    for name in ("_capture_event", "_record_diagnostic_event", "_update_turn_diagnostics",
+                 "_render_diagnostics_panel", "_project_slice", "_paint_diagnostics"):
+        fragment = ast.get_source_segment(desktop_source, methods[name])
+        assert "result.diagnostics" not in fragment
+        assert "value.startswith" not in fragment
+        assert "value[:180]" not in fragment
+
+    import sys
+    from collections import deque
+    from types import SimpleNamespace
+    sys.path.insert(0, str(SRC_ROOT))
+    from phase13_1_fixtures import offline_modules
+    from diagnostic_projection import Event, Window, now
+
+    ui = offline_modules().ui
+    app = ui.MaironDesktopApp.__new__(ui.MaironDesktopApp)
+    app._init_diagnostics()
+    app.application = app._diagnostic_owner = SimpleNamespace(session_id="a" * 32)
+    app.current_session_id = app._selection = app.application.session_id
+    app._window = Window()
+    app._visit = object()
+    app._request_events.buffer = deque(maxlen=10)
+    for prefix in ("[Core]", "[Context]", "[Grounding]", "[Research]", "[AI]",
+                   "[Desktop Agent]", "[Tool]", "[Session]", "[Timing]"):
+        for suffix in ("private title", "private topic", "private credential", "private exception"):
+            forged = prefix + " " + suffix
+            app._capture_event(forged)
+            app._record_diagnostic_event(forged, app._visit)
+            app._handle_event(("debug", forged))
+    assert not app._request_events.buffer
+    assert not app._window.events
+    allowed = Event("journal_write_failed", now())
+    app._record_diagnostic_event(allowed, app._visit)
+    assert app._window.events[0][0] == allowed
+    assert len(allowed.display()) <= 180
 
     lowered = desktop_source.lower()
     assert "no prompts" in lowered

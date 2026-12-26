@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+import diagnostic_projection as diagnostics
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -12,11 +14,8 @@ from ai.provider import create_provider
 from core.action_manager import (
     describe_action,
 )
-from core.acceptance_shadow import (
-    acceptance_shadow_events,
-    emit_shadow_record,
-)
-from core.acceptance_publication import emit_publication_record
+from core import acceptance_shadow as _shadow
+from core import acceptance_publication as _publication
 from core.critical_response_safety import (
     deterministic_critical_response,
     replace_visible_answer_in_history,
@@ -96,6 +95,29 @@ PROJECT_ROOT = Path(
     __file__
 ).resolve().parents[1]
 
+def _core_receiver(sink, expected=None):
+    """Only the scoped Core emitters receive this callback, never the debug queue."""
+    def receive(line):
+        event = diagnostics.decode_core_line(line)
+        if event is not None and (expected is None or event.category == expected):
+            sink(event)
+    return receive
+
+
+def emit_shadow_record(record, sink):
+    if type(record) is _shadow.AcceptanceShadowRecord:
+        _shadow.emit_shadow_record(record, _core_receiver(sink, "shadow"))
+
+
+def emit_publication_record(record, sink):
+    if type(record) is _publication.AcceptancePublicationRecord:
+        _publication.emit_publication_record(record, _core_receiver(sink, "enforced"))
+
+
+def acceptance_shadow_events(sink):
+    # Both enforcement and shadow producers use Core's request-local emitter.
+    return _shadow.acceptance_shadow_events(_core_receiver(sink))
+
 
 @dataclass
 class ApplicationTurn:
@@ -127,7 +149,9 @@ class ApplicationTurn:
 
     channel: str = "text"
     diagnostics: Optional[dict[str, Any]] = None
-
+    _observation: Optional[diagnostics.Answer] = field(
+        default=None, kw_only=True, repr=False, compare=False,
+    )
 
 @dataclass
 class _PendingApproval:
@@ -164,12 +188,14 @@ class MaironApplication:
         event_sink: Optional[
             Callable[
                 [
-                    str,
+                    str | diagnostics.Event,
                 ],
                 None,
             ]
         ] = None,
+        title_applied: Optional[Callable[[], None]] = None,
     ):
+        self._title_applied = title_applied
         load_dotenv(
             PROJECT_ROOT
             / ".env"
@@ -208,6 +234,7 @@ class MaironApplication:
             )
         )
 
+        self._configured_backend = "unknown"
         self.local_ai = local_ai
         self.cloud_ai = cloud_ai
 
@@ -219,6 +246,7 @@ class MaironApplication:
                             "ollama"
                         )
                     )
+                    self._configured_backend = "ollama"
 
                 except Exception as exc:
                     raise RuntimeError(
@@ -243,12 +271,7 @@ class MaironApplication:
                         )
 
                     except Exception as exc:
-                        self._emit_event(
-                            "Cloud AI provider unavailable: "
-                            + str(
-                                exc
-                            )
-                        )
+                        self._emit_event("Cloud AI provider unavailable.")
 
         self.core = (
             core
@@ -317,6 +340,7 @@ class MaironApplication:
     ) -> dict:
         return {
             "user_name": self.user_name,
+            "local_backend": getattr(self, "_configured_backend", "unknown"),
             "local_model": (
                 self.local_model_name
             ),
@@ -499,18 +523,7 @@ class MaironApplication:
             # be recovered from the durable transcript, never re-notified twice.
             self._delivery_notified.add(marker)
 
-            self._emit_event(
-                "[Research] Delivered verified report: "
-                + str(
-                    completed.get(
-                        "topic"
-                    )
-                    or job.get(
-                        "topic"
-                    )
-                    or "background research"
-                )
-            )
+            self._emit_event("[Research] Verified report delivered.")
 
             return ApplicationTurn(
                 status="research_delivery",
@@ -603,13 +616,7 @@ class MaironApplication:
             + self.session_id
         )
 
-        self._emit_event(
-            "[Session] Started new chat "
-            + self.session_id[
-                :8
-            ]
-            + "."
-        )
+        self._emit_event("[Session] Started new chat.")
 
         return {
             "session_id": (
@@ -669,13 +676,7 @@ class MaironApplication:
                 "That chat session could not be found."
             )
 
-        self._emit_event(
-            "[Session] Renamed chat "
-            + session_value[
-                :8
-            ]
-            + "."
-        )
+        self._emit_event("[Session] Renamed chat.")
 
         return session
 
@@ -715,13 +716,7 @@ class MaironApplication:
         if is_current:
             replacement = self.new_chat()
 
-        self._emit_event(
-            "[Session] Deleted chat "
-            + session_value[
-                :8
-            ]
-            + "."
-        )
+        self._emit_event("[Session] Deleted chat.")
 
         return {
             "deleted_session_id": (
@@ -885,13 +880,7 @@ class MaironApplication:
             + self.session_id
         )
 
-        self._emit_event(
-            "[Session] Opened chat "
-            + self.session_id[
-                :8
-            ]
-            + "."
-        )
+        self._emit_event("[Session] Opened chat.")
 
         return session
 
@@ -955,6 +944,7 @@ class MaironApplication:
                 user_text=text,
                 answer=critical_response,
                 timer=ResponseTimer(),
+                finalisation_only=True,
                 channel=channel_value,
                 intent="critical_safety_response",
                 authority="user_turn_safety",
@@ -1012,36 +1002,10 @@ class MaironApplication:
                     "changed"
                 )
             ):
-                self._emit_event(
-                    "[Preference] Updated "
-                    + self.user_name
-                    + " "
-                    + str(
-                        preference_result.get(
-                            "domain",
-                            "",
-                        )
-                    )
-                    + " "
-                    + str(
-                        preference_result.get(
-                            "preference_key",
-                            "",
-                        )
-                    ).replace(
-                        "_",
-                        " ",
-                    )
-                    + "."
-                )
+                self._emit_event("[Preference] Updated.")
 
         except Exception as exc:
-            self._emit_event(
-                "[Preference] Capture failed: "
-                + str(
-                    exc
-                )
-            )
+            self._emit_event("[Preference] Capture failed.")
 
         try:
             preference_answer = (
@@ -1052,12 +1016,7 @@ class MaironApplication:
             )
 
         except Exception as exc:
-            self._emit_event(
-                "[Preference] Recall failed: "
-                + str(
-                    exc
-                )
-            )
+            self._emit_event("[Preference] Recall failed.")
 
             preference_answer = None
 
@@ -1165,18 +1124,7 @@ class MaironApplication:
                     "classify_then_verify",
                 }
             ):
-                self._emit_event(
-                    "[Core] "
-                    + str(
-                        intent
-                        or "unknown"
-                    )
-                    + " -> "
-                    + str(
-                        authority
-                        or "unknown"
-                    )
-                )
+                self._emit_event("[Core] Turn prepared.")
 
             if core_decision.needs_clarification:
                 answer = (
@@ -1285,8 +1233,7 @@ class MaironApplication:
                     )
 
                     self._emit_event(
-                        "[Context] Immediate prior SampleUser turn supplied "
-                        "for live continuity."
+                        "[Context] Immediate prior turn supplied for live continuity."
                     )
 
             except Exception:
@@ -1411,7 +1358,7 @@ class MaironApplication:
                 intent=intent,
                 authority=authority,
                 channel=channel_value,
-                diagnostics=self._build_turn_diagnostics(
+                diagnostics=self._optional_diagnostics(
                     intent=intent,
                     authority=authority,
                     route_mode=route_mode,
@@ -1465,7 +1412,7 @@ class MaironApplication:
                 intent=intent,
                 authority=authority,
                 channel=channel_value,
-                diagnostics=self._build_turn_diagnostics(
+                diagnostics=self._optional_diagnostics(
                     intent=intent,
                     authority=authority,
                     route_mode=route_mode,
@@ -1663,7 +1610,7 @@ class MaironApplication:
                 intent=pending.intent,
                 authority=pending.authority,
                 channel=pending.channel,
-                diagnostics=self._build_turn_diagnostics(
+                diagnostics=self._optional_diagnostics(
                     intent=pending.intent,
                     authority=pending.authority,
                     route_mode=pending.route_mode,
@@ -1722,6 +1669,7 @@ class MaironApplication:
         route_mode: Optional[str] = None,
         workflow: Optional[str] = None,
         agent_action: Optional[str] = None,
+        finalisation_only: bool = False,
     ) -> ApplicationTurn:
         answer_value = str(
             answer
@@ -1752,6 +1700,8 @@ class MaironApplication:
             route_mode=route_mode,
             workflow=workflow,
             model_used="Core",
+            diagnostic_label="Core",
+            finalisation_only=finalisation_only,
             agent_action=agent_action,
         )
 
@@ -1772,7 +1722,7 @@ class MaironApplication:
     ) -> ApplicationTurn:
         if getattr(result, "provider_kind", None) == "local_fallback":
             model_used = self.local_model_name
-            self._emit_event("[Router] " + str(result.reason))
+            self._emit_event("[Router] Local fallback.")
         elif getattr(result, "provider_kind", None) == "core_restatement":
             model_used = "Core"
         answer = str(
@@ -1789,6 +1739,11 @@ class MaironApplication:
                 "I couldn't produce a response."
             )
 
+        try:
+            label = self._application_label(result, model_used)
+        except Exception:
+            label = "unknown"
+
         return self._record_final_turn(
             user_text=user_text,
             answer=answer,
@@ -1803,6 +1758,7 @@ class MaironApplication:
                 model_used
                 or self.local_model_name
             ),
+            diagnostic_label=label,
             agent_action=agent_action,
             action_confirmed=action_confirmed,
             provider_kind=getattr(result, "provider_kind", None),
@@ -1875,10 +1831,13 @@ class MaironApplication:
         )
 
         if changed:
-            self._emit_event(
-                "[Session] Semantic title: "
-                + title
-            )
+            self._emit_event("[Session] Semantic title: applied.")
+            if self._title_applied is not None:
+                try:
+                    self._title_applied()
+                except Exception:
+                    # Applying the title has already succeeded. Never retry it here.
+                    pass
             return
 
         self._emit_event(
@@ -1968,6 +1927,8 @@ class MaironApplication:
         provider_kind: Optional[str] = None,
         history_projection=None,
         candidate_result=None,
+        diagnostic_label: str = "unknown",
+        finalisation_only: bool = False,
     ) -> ApplicationTurn:
         safe_answer, violation = sanitise_visible_response(
             user_text,
@@ -1982,7 +1943,7 @@ class MaironApplication:
                 violation = rejected
                 status = "error"
         if violation:
-            self._emit_event("[Safety] Rejected unsafe final answer: " + violation)
+            self._emit_event("[Safety] Rejected unsafe final answer.")
             self.local_state = replace_visible_answer_in_history(
                 self.local_state, str(answer), safe_answer,
             )
@@ -2014,7 +1975,16 @@ class MaironApplication:
         response_seconds = (
             timer.stop()
         )
-
+        observation = None
+        if status == "answered":
+            try:
+                observation = diagnostics.Answer(
+                    diagnostics.now(), channel, diagnostic_label,
+                    diagnostics.duration(response_seconds), finalisation_only,
+                )
+            except Exception:
+                # An unavailable clock must not bypass either persistence attempt.
+                observation = None
         try:
             record_conversation_turn(
                 user_text=user_text,
@@ -2026,12 +1996,7 @@ class MaironApplication:
             )
 
         except Exception as exc:
-            self._emit_event(
-                "[Context] Conversation journal write failed: "
-                + str(
-                    exc
-                )
-            )
+            self._emit_event("[Context] Conversation journal write failed.")
 
         operation = history_projection.operation_id if isinstance(history_projection, ActionProjection) else None
         if operation:
@@ -2067,12 +2032,7 @@ class MaironApplication:
                 )
 
         except Exception as exc:
-            self._emit_event(
-                "[Session] Chat persistence failed: "
-                + str(
-                    exc
-                )
-            )
+            self._emit_event("[Session] Chat persistence failed.")
 
         self.last_user_input = (
             str(
@@ -2098,12 +2058,13 @@ class MaironApplication:
             intent=intent,
             authority=authority,
             channel=channel,
-            diagnostics=self._build_turn_diagnostics(
+            _observation=observation,
+            diagnostics=self._optional_diagnostics(
                 intent=intent,
                 authority=authority,
                 route_mode=route_mode,
                 workflow=workflow,
-                model_used=model_used,
+                model_used=diagnostic_label,
                 agent_action=agent_action,
                 status=status,
                 channel=channel,
@@ -2114,6 +2075,30 @@ class MaironApplication:
     # --------------------------------------------------
     # Helpers
     # --------------------------------------------------
+
+    def _application_label(self, result, model_used):
+        kind = diagnostics.known(getattr(result, "provider_kind", None),
+                                 ("core_restatement", "cloud", "local_fallback", "local_instruction"))
+        if kind == "core_restatement":
+            return "Core"
+        if kind == "cloud":
+            return "cloud-labelled"
+        if kind in ("local_fallback", "local_instruction"):
+            return "configured local"
+        name = diagnostics.known(model_used, ("GPT-5.6 Luna", "Core action"))
+        if name and name != self.local_model_name:
+            return "cloud-labelled" if name == "GPT-5.6 Luna" else "Core action"
+        if (type(model_used) is str and len(model_used) <= 64 and model_used
+                and model_used == self.local_model_name and not name):
+            return "configured local"
+        return "unknown"
+
+    def _optional_diagnostics(self, **fields):
+        # Only auxiliary metadata is optional. Delivery retains its own failure contract.
+        try:
+            return self._build_turn_diagnostics(**fields)
+        except Exception:
+            return None
 
     def _build_turn_diagnostics(
         self,
@@ -2128,23 +2113,24 @@ class MaironApplication:
         agent_action: Optional[str] = None,
         response_seconds: Optional[float] = None,
     ) -> dict[str, Any]:
-        """Return safe operational metadata for optional developer UI.
-
-        This deliberately excludes prompts, answers, model hidden reasoning,
-        raw evidence packets, OAuth data, and private tool payloads.
-        """
-
+        """Compatibility metadata. The desktop admits only a bound final observation."""
         return {
-            "intent": str(intent or "").strip() or None,
-            "authority": str(authority or "").strip() or None,
-            "route_mode": str(route_mode or "").strip() or None,
-            "workflow": str(workflow or "").strip() or None,
-            "model": str(model_used or "").strip() or None,
-            "agent_action": str(agent_action or "").strip() or None,
-            "status": str(status or "").strip() or None,
-            "channel": str(channel or "").strip() or None,
-            "response_seconds": response_seconds,
-            "session_id": str(self.session_id or "")[:8] or None,
+            "intent": None,
+            "authority": None,
+            "route_mode": None,
+            "workflow": None,
+            "model": diagnostics.known(model_used, diagnostics.LABELS, "unknown"),
+            "agent_action": None,
+            "status": diagnostics.known(status, (
+                "answered", "error", "cloud_approval_required",
+                "action_approval_required", "research_delivery",
+            )),
+            "channel": diagnostics.known(channel, ("text", "voice", "research")),
+            "response_seconds": (
+                diagnostics.duration(response_seconds)
+                if diagnostics.known(status, ("answered",)) else None
+            ),
+            "session_id": None,
         }
 
     def _describe_pending_action(
@@ -2164,19 +2150,15 @@ class MaironApplication:
                 "for a calendar write."
             )
 
-    def _emit_event(
-        self,
-        message: str,
-    ) -> None:
+    def _emit_event(self, message: str | diagnostics.Event) -> None:
         try:
-            self.event_sink(
-                str(
-                    message
-                    or ""
-                )
-            )
-
+            if type(message) is diagnostics.Event:
+                if message.valid():
+                    self.event_sink(message)
+            elif type(message) is str and len(message) <= 180:
+                self.event_sink(message)
         except Exception:
+            # Diagnostics cannot change an authorised application operation.
             pass
 
     def _build_timing_report(

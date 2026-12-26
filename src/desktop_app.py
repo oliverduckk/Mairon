@@ -7,6 +7,11 @@ import queue
 import subprocess
 import sys
 import threading
+from collections import deque
+from functools import wraps
+from typing import NamedTuple
+
+import diagnostic_projection as diag
 import time
 import tkinter as tk
 from tkinter import messagebox, simpledialog
@@ -69,7 +74,32 @@ MIN_SIDEBAR_WIDTH = 165
 MAX_SIDEBAR_WIDTH = 320
 SIDEBAR_SPLITTER_WIDTH = 10
 DIAGNOSTICS_PANEL_WIDTH = 270
-MAX_DIAGNOSTIC_EVENTS = 10
+_TITLE_APPLIED = object()
+
+
+class _CapturedEvents(NamedTuple):
+    items: tuple[diag.Event, ...]
+    dropped: bool
+
+
+def _presentation(method):
+    """Contain failures of observation and widget code only, never application work."""
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except Exception:
+            # Fail closed. No diagnostic data can be carried into the next visit.
+            self._visit = self._window = self._ticket = self._diagnostic_owner = None
+            self._selection = self._config_owner = self._config_sample = None
+            self._approval_kind = "unknown"
+            try:
+                self._cancel_projection()
+                self.timing_label.config(text="")
+                self._paint_diagnostics("Unavailable" if self._can_display() else "")
+            except Exception:  # Secondary failure in diagnostic cleanup only.
+                pass
+    return run
 
 CREATE_NO_WINDOW = getattr(
     subprocess,
@@ -2348,13 +2378,7 @@ class MaironDesktopApp:
         self._sidebar_width_save_after_id = None
         self._sidebar_restore_after_id = None
 
-        # Developer diagnostics are deliberately transient and off by default.
-        # They expose safe operational metadata only; prompts, answers, private
-        # evidence payloads and model hidden reasoning never enter this panel.
-        self.diagnostics_visible = False
-        self._diagnostic_events = []
-        self._last_turn_diagnostics = {}
-
+        self._init_diagnostics()
         self._build_ui()
 
         if self.native_windows_chrome:
@@ -3087,9 +3111,9 @@ class MaironDesktopApp:
         if panel is not None:
             if self.diagnostics_visible:
                 panel.grid()
-                self._render_diagnostics_panel()
             else:
                 panel.grid_remove()
+        self._panel_mapped(self.diagnostics_visible)
 
         state_label = getattr(
             self,
@@ -4101,114 +4125,17 @@ class MaironDesktopApp:
             ),
         )
 
-        fields = tk.Frame(
-            panel,
-            bg=self.theme[
-                "surface"
-            ],
-        )
-        fields.pack(
-            fill="x",
-            padx=14,
-        )
-        fields.grid_columnconfigure(
-            1,
-            weight=1,
-        )
-
-        self.diagnostics_value_labels = {}
-
-        for row_index, (key, label_text) in enumerate((
-            ("intent", "Intent"),
-            ("authority", "Authority"),
-            ("route_mode", "Mode"),
-            ("workflow", "Workflow"),
-            ("model", "Model"),
-            ("agent_action", "Agent action"),
-            ("status", "Status"),
-            ("channel", "Channel"),
-            ("response_seconds", "Response"),
-            ("session_id", "Session"),
-        )):
-            tk.Label(
-                fields,
-                text=label_text,
-                bg=self.theme[
-                    "surface"
-                ],
-                fg=self.theme[
-                    "text_muted"
-                ],
-                anchor="w",
-                font=(
-                    self.font_family,
-                    7,
-                    "bold",
-                ),
-            ).grid(
-                row=row_index,
-                column=0,
-                sticky="nw",
-                padx=(
-                    0,
-                    10,
-                ),
-                pady=2,
-            )
-
-            value_label = tk.Label(
-                fields,
-                text="—",
-                bg=self.theme[
-                    "surface"
-                ],
-                fg=self.theme[
-                    "text_secondary"
-                ],
-                justify="left",
-                anchor="w",
-                wraplength=150,
-                font=(
-                    self.font_family,
-                    7,
-                ),
-            )
-            value_label.grid(
-                row=row_index,
-                column=1,
-                sticky="ew",
-                pady=2,
-            )
-            self.diagnostics_value_labels[
-                key
-            ] = value_label
-
-        tk.Label(
-            panel,
-            text="RECENT EVENTS",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
-            font=(
-                self.font_family,
-                7,
-                "bold",
-            ),
-        ).pack(
-            anchor="w",
-            padx=14,
-            pady=(
-                14,
-                5,
-            ),
-        )
-
+        tk.Button(
+            panel, text="Refresh", command=self._render_diagnostics_panel,
+            font=(self.font_family, 9), bg=self.theme["surface_hover"],
+            fg=self.theme["text_primary"], relief="flat", cursor="hand2",
+        ).pack(fill="x", padx=14, pady=(0, 8))
+        panel.bind("<Unmap>", lambda event: self._panel_mapped(False))
+        panel.bind("<Map>", lambda event: self._panel_mapped(True))
         event_text = tk.Text(
             panel,
-            height=9,
+            height=9, width=1,
+            padx=8, pady=6, exportselection=False, undo=False,
             bg=self.theme[
                 "surface_hover"
             ],
@@ -4225,9 +4152,12 @@ class MaironDesktopApp:
             cursor="arrow",
             font=(
                 self.font_family,
-                7,
+                9,
             ),
         )
+        scroll = ThemedScrollbar(panel, command=event_text.yview_moveto, theme=self.theme, width=9)
+        scroll.pack(side="right", fill="y", pady=(0, 14))
+        event_text.configure(yscrollcommand=scroll.set)
         event_text.pack(
             fill="both",
             expand=True,
@@ -4239,166 +4169,283 @@ class MaironDesktopApp:
         )
         self.diagnostics_event_text = event_text
 
-    def _record_diagnostic_event(
-        self,
-        text: str,
-    ) -> None:
-        value = str(
-            text
-            or ""
-        ).strip()
+    def _init_diagnostics(self):
+        self.diagnostics_visible = False
+        self._closing_diagnostics = False
+        self._unmapped = False
+        self._agent_sample = None
+        self._config_owner = self._config_sample = None
+        self._approval_kind = "unknown"
+        self._diagnostic_owner = self._selection = self._visit = None
+        self._ticket = self._window = None
+        self._request_events = threading.local()
+        self._scheduled = self._after_id = self._cursor = self._deadline = None
+        self._generation = 0
 
-        safe_prefixes = (
-            "[Core]",
-            "[Context]",
-            "[Grounding]",
-            "[Research]",
-            "[AI]",
-            "[Desktop Agent]",
-            "[Tool]",
-            "[Session]",
-            "[Timing]",
-        )
+    def _can_display(self):
+        return self.diagnostics_visible and not self._closing_diagnostics and not self._unmapped
 
-        if not value.startswith(
-            safe_prefixes
-        ):
+    def _eligible(self):
+        sid = self.current_session_id
+        return (not self._closing_diagnostics and self._visit is not None
+                and self.application is not None and self.application is self._diagnostic_owner
+                and type(sid) is str and 0 < len(sid) <= 128 and self._selection == sid
+                and type(self.application.session_id) is str and self.application.session_id == sid)
+
+    def _cancel_projection(self):
+        self._generation += 1
+        handle = self._after_id
+        self._scheduled = self._after_id = self._cursor = self._deadline = None
+        if handle is not None:
+            try:
+                self.root.after_cancel(handle)
+            except tk.TclError:
+                pass
+
+    def _paint_diagnostics(self, text):
+        widget = self.diagnostics_event_text
+        widget.config(state="normal")
+        try:
+            widget.delete("1.0", "end")
+            if text:
+                widget.insert("1.0", text)
+        finally:
+            widget.config(state="disabled")
+
+    def _ownership_changed(self):
+        return ((self._config_owner is not None and self.application is not self._config_owner)
+                or (self._visit is not None and not self._eligible()))
+
+    def _drop_visit(self):
+        # APP configuration outlives individual visits, including the revoke/bind gap.
+        if self._closing_diagnostics or self.application is not self._config_owner:
+            self._config_owner = self._config_sample = None
+        self._visit = self._selection = self._diagnostic_owner = None
+        self._window = self._ticket = None
+        self._approval_kind = "unknown"
+        self._cancel_projection()
+        self.timing_label.config(text="")
+        self._paint_diagnostics("")
+
+    @_presentation
+    def _bind_diagnostics(self, status=None):
+        self._drop_visit()
+        sid = self.current_session_id
+        if (not self._closing_diagnostics and self.application is not None
+                and type(sid) is str and 0 < len(sid) <= 128
+                and type(self.application.session_id) is str and self.application.session_id == sid):
+            self._selection = sid
+            self._diagnostic_owner = self.application
+            self._visit = object()
+            self._window = diag.Window()
+            self._approval_kind = "none"
+            if status is not None:
+                self._config_owner = self.application
+                cloud = status.get("cloud_available")
+                self._config_sample = (diag.now(), diag.model_category(status.get("local_model")),
+                                       cloud if type(cloud) is bool else None,
+                                       diag.known(status.get("local_backend"), ("ollama",), "unknown"))
+                self._approval_kind = diag.known(status.get("pending_approval"), ("cloud", "action"),
+                                                 "none" if status.get("pending_approval", "unknown") is None else "unknown")
+        self._render_diagnostics_panel()
+
+    @_presentation
+    def _revoke_diagnostics(self):
+        self._drop_visit()
+
+    @_presentation
+    def _new_ticket(self, *, resolving=False):
+        if not self._eligible():
+            self._drop_visit()
+            return None
+        ticket = self._ticket = object()
+        if resolving:
+            self._approval_kind = "resolving"
+        self._render_diagnostics_panel()
+        return ticket
+
+    def _begin_capture(self):
+        try:
+            self._request_events.dropped = False
+            self._request_events.buffer = deque(maxlen=diag.EVENTS)
+        except Exception:
+            return False
+        return True
+
+    def _end_capture(self, active):
+        if active:
+            try:
+                buffer = self._request_events.buffer
+                dropped = self._request_events.dropped
+                del self._request_events.buffer, self._request_events.dropped
+                if type(buffer) is deque and buffer.maxlen == diag.EVENTS:
+                    return _CapturedEvents(tuple(buffer), dropped)
+            except Exception:
+                pass
+        return ()
+
+    def _capture_event(self, value):
+        # This sink only collects within the originating worker's request.
+        target = getattr(self._request_events, "buffer", None)
+        if target is None:
             return
+        if type(value) is str:
+            if len(value) > 64:
+                return
+            code = {
+                "[Context] Conversation journal write failed.": "journal_write_failed",
+                "[Session] Chat persistence failed.": "chat_write_failed",
+            }.get(value)
+            if code is None:
+                return
+            value = diag.Event(code, diag.now())
+        if type(value) is diag.Event and value.valid():
+            if len(target) == diag.EVENTS:
+                self._request_events.dropped = True
+            target.append(value)
 
-        # Keep the panel operational rather than becoming a raw log viewer.
-        # Long/private payloads are never accepted here.
-        value = value[:180]
-
-        self._diagnostic_events.append(
-            value
-        )
-        self._diagnostic_events = (
-            self._diagnostic_events[
-                -MAX_DIAGNOSTIC_EVENTS:
-            ]
-        )
-
-        if self.diagnostics_visible:
+    @_presentation
+    def _record_diagnostic_event(self, event, visit):
+        if self._visit is not None and not self._eligible():
+            self._drop_visit()
+            return
+        if visit is not None and visit is self._visit and self._window.event(event, diag.now()):
             self._render_diagnostics_panel()
 
-    def _update_turn_diagnostics(
-        self,
-        result: ApplicationTurn,
-    ) -> None:
-        data = dict(
-            result.diagnostics
-            or {}
-        )
-
-        if not data.get(
-            "intent"
-        ):
-            data[
-                "intent"
-            ] = result.intent
-
-        if not data.get(
-            "authority"
-        ):
-            data[
-                "authority"
-            ] = result.authority
-
-        if data.get(
-            "response_seconds"
-        ) is None:
-            data[
-                "response_seconds"
-            ] = result.response_seconds
-
-        if not data.get(
-            "status"
-        ):
-            data[
-                "status"
-            ] = result.status
-
-        if not data.get(
-            "channel"
-        ):
-            data[
-                "channel"
-            ] = result.channel
-
-        self._last_turn_diagnostics = data
-
-        if self.diagnostics_visible:
-            self._render_diagnostics_panel()
-
-    def _render_diagnostics_panel(
-        self,
-    ) -> None:
-        labels = getattr(
-            self,
-            "diagnostics_value_labels",
-            {},
-        )
-        data = dict(
-            self._last_turn_diagnostics
-            or {}
-        )
-
-        for key, label in labels.items():
-            value = data.get(
-                key
-            )
-
-            if (
-                key == "response_seconds"
-                and value is not None
-            ):
-                try:
-                    value = f"{float(value):.2f}s"
-                except (
-                    TypeError,
-                    ValueError,
-                ):
-                    pass
-
-            text = str(
-                value
-                if value not in {
-                    None,
-                    "",
-                }
-                else "—"
-            )
-
-            label.config(
-                text=text
-            )
-
-        event_text = getattr(
-            self,
-            "diagnostics_event_text",
-            None,
-        )
-
-        if event_text is None:
+    @_presentation
+    def _update_turn_diagnostics(self, result, ticket, events, delivery_visit):
+        if not self._eligible():
+            self._drop_visit()
             return
+        if result.status == "research_delivery" or result.channel == "research":
+            if delivery_visit is self._visit:
+                self.timing_label.config(text="Delivery · not measured")
+                self._record_diagnostic_event(diag.Event("delivery_unmeasured", diag.now()), self._visit)
+            return
+        if ticket is None or ticket is not self._ticket:
+            return
+        self._ticket = None
+        observed = diag.now()
+        # Only the system report has already passed APP's pending check here.
+        # Worker errors and unrecognized outcomes do not establish absence.
+        self._approval_kind = "none" if result.status == "system" else "unknown"
+        if type(events) is _CapturedEvents:
+            if events.dropped is True:
+                self._window.events_dropped = True
+            events = events.items
+        if type(events) is tuple and len(events) <= diag.EVENTS:
+            for event in events:
+                self._window.event(event, observed)
+        if result.status in ("cloud_approval_required", "action_approval_required"):
+            self._approval_kind = "cloud" if result.status == "cloud_approval_required" else "action"
+            self._window.event(diag.Event("approval_requested", observed), observed)
+        elif result.status == "pending_approval_exists":
+            self._approval_kind = diag.known(result.approval_kind, ("cloud", "action"), "unknown")
+        elif result.status == "answered" and result.answer:
+            answer = result._observation
+            if (type(answer) is not diag.Answer or not answer.valid()
+                    or answer.channel != result.channel
+                    or answer.seconds != diag.duration(result.response_seconds)):
+                answer = None
+            self.timing_label.config(text="")
+            if self._window.admit(answer, observed):
+                # Ordinary answers follow the pending check or a completed resolution.
+                # Critical direct answers can precede the pending check.
+                if not answer.finalisation_only:
+                    self._approval_kind = "none"
+                self._window.event(diag.Event("response_admitted", observed), observed)
+                basis = "Finalisation" if answer.finalisation_only else "Active"
+                self.timing_label.config(text=basis + " " + diag.seconds_text(answer.seconds))
+        self._render_diagnostics_panel()
 
-        event_text.config(
-            state="normal"
-        )
-        event_text.delete(
-            "1.0",
-            "end",
-        )
-        event_text.insert(
-            "1.0",
-            "\n".join(
-                self._diagnostic_events
-            )
-            or "No diagnostic events yet.",
-        )
-        event_text.config(
-            state="disabled"
-        )
+    @_presentation
+    def _observe_agent(self, ready, stamp):
+        if type(ready) is bool and type(stamp) is diag.Instant:
+            self._agent_sample = ready, stamp, diag.now()
+        else:
+            self._agent_sample = None
+        self._render_diagnostics_panel()
+
+    @_presentation
+    def _panel_mapped(self, visible):
+        self._unmapped = not visible
+        if visible:
+            self._render_diagnostics_panel()
+        else:
+            self._cancel_projection()
+            self._paint_diagnostics("")
+
+    def _schedule_slice(self):
+        if self._scheduled is None:
+            marker = self._scheduled = object()
+            self._after_id = self.root.after(1, lambda: self._project_slice(marker))
+
+    @_presentation
+    def _render_diagnostics_panel(self):
+        if not self._can_display():
+            return
+        if self._ownership_changed():
+            self._drop_visit()
+        if self._deadline is None:
+            self._deadline = time.monotonic_ns() + diag.QUERY_NS
+        # Replace the snapshot, never extend the first request's deadline.
+        self._generation += 1
+        self._cursor = None
+        self._schedule_slice()
+
+    def _snapshot(self):
+        sample = self._config_sample if self.application is self._config_owner else None
+        config, model, cloud, backend = sample or (None, "unknown", None, "unknown")
+        info = diag.Overview(config, model, cloud, self._agent_sample, self._approval_kind,
+                             (self.busy, self.voice_recording, self.speaking), backend)
+        return diag.Projection(info, self._window, diag.now())
+
+    def _checkpoint(self, generation):
+        if generation != self._generation or not self._can_display():
+            return False
+        if self._ownership_changed():
+            self._drop_visit()
+            return False
+        if time.monotonic_ns() >= self._deadline:
+            self._cancel_projection()
+            self._paint_diagnostics("Unavailable · refresh timed out")
+            return False
+        if self._cursor is not None and (
+                self._cursor.activity != (self.busy, self.voice_recording, self.speaking)
+                or (self._window is not None and self._cursor.revision != self._window.revision)):
+            self._cancel_projection()
+            self._paint_diagnostics("Unavailable · observations changed")
+            return False
+        return True
+
+    @_presentation
+    def _project_slice(self, marker):
+        if marker is not self._scheduled:
+            return
+        self._scheduled = self._after_id = None
+        generation = self._generation
+        if not self._checkpoint(generation):
+            return
+        until = time.monotonic_ns() + diag.SLICE_NS
+        if self._cursor is None:
+            self._cursor = self._snapshot()
+        cursor = self._cursor
+        for _ in range(diag.SLICE_ROWS):
+            if not self._checkpoint(generation):
+                return
+            if time.monotonic_ns() >= until:
+                break
+            done = cursor.advance()
+            if not self._checkpoint(generation):
+                return
+            if done:
+                _, text = cursor.finish(diag.now())
+                if self._checkpoint(generation):
+                    self._cursor = self._deadline = None
+                    self._paint_diagnostics(text)
+                return
+        if self._checkpoint(generation):
+            self._schedule_slice()
 
     # --------------------------------------------------
     # Bootstrap
@@ -4410,27 +4457,24 @@ class MaironDesktopApp:
         agent_ready = (
             self.agent_manager.ensure_running()
         )
-
+        try:
+            stamp = diag.now()
+        except Exception:
+            stamp = None
         self.events.put(
             (
                 "agent_status",
                 agent_ready,
+                stamp,
             )
         )
 
+        title_owner = object()
         try:
             application = (
                 MaironApplication(
-                    event_sink=(
-                        lambda message: (
-                            self.events.put(
-                                (
-                                    "debug",
-                                    message,
-                                )
-                            )
-                        )
-                    )
+                    event_sink=self._capture_event,
+                    title_applied=lambda: self.events.put(("debug", _TITLE_APPLIED, title_owner)),
                 )
             )
 
@@ -4450,6 +4494,7 @@ class MaironDesktopApp:
             (
                 "application_ready",
                 application,
+                title_owner,
             )
         )
 
@@ -5161,6 +5206,8 @@ class MaironDesktopApp:
         if not confirmed:
             return
 
+        if session_id == self.current_session_id:
+            self._revoke_diagnostics()
         try:
             result = self.application.delete_chat(
                 session_id
@@ -5198,6 +5245,7 @@ class MaironDesktopApp:
                 or ""
             )
 
+            self._bind_diagnostics()
             self.chat.clear_messages()
 
             self.chat_title_label.config(
@@ -5219,6 +5267,7 @@ class MaironDesktopApp:
         ):
             return
 
+        self._revoke_diagnostics()
         try:
             session = self.application.new_chat()
         except Exception as exc:
@@ -5236,6 +5285,7 @@ class MaironDesktopApp:
             or ""
         )
 
+        self._bind_diagnostics()
         self.chat.clear_messages()
 
         self.chat_title_label.config(
@@ -5265,6 +5315,7 @@ class MaironDesktopApp:
         ):
             return
 
+        self._revoke_diagnostics()
         try:
             session = self.application.open_chat(
                 session_id
@@ -5284,6 +5335,7 @@ class MaironDesktopApp:
             or ""
         )
 
+        self._bind_diagnostics()
         self.chat.clear_messages()
 
         for turn in session.get(
@@ -5396,6 +5448,7 @@ class MaironDesktopApp:
             args=(
                 text,
                 "text",
+                self._new_ticket(),
             ),
             daemon=True,
         ).start()
@@ -5404,7 +5457,9 @@ class MaironDesktopApp:
         self,
         text: str,
         channel: str = "text",
+        ticket=None,
     ) -> None:
+        capturing = self._begin_capture()
         try:
             result = (
                 self.application.submit_text(
@@ -5421,11 +5476,13 @@ class MaironDesktopApp:
                     exc
                 ),
             )
-
+        finally:
+            notices = self._end_capture(capturing)
         self.events.put(
             (
                 "turn_result",
                 result,
+                ticket, notices,
             )
         )
 
@@ -5695,6 +5752,7 @@ class MaironDesktopApp:
             target=self._approval_worker,
             args=(
                 approved,
+                self._new_ticket(resolving=True),
             ),
             daemon=True,
         ).start()
@@ -5702,7 +5760,9 @@ class MaironDesktopApp:
     def _approval_worker(
         self,
         approved: bool,
+        ticket=None,
     ) -> None:
+        capturing = self._begin_capture()
         try:
             result = (
                 self.application
@@ -5718,11 +5778,13 @@ class MaironDesktopApp:
                     exc
                 ),
             )
-
+        finally:
+            notices = self._end_capture(capturing)
         self.events.put(
             (
                 "turn_result",
                 result,
+                ticket, notices,
             )
         )
 
@@ -5835,6 +5897,7 @@ class MaironDesktopApp:
     ) -> None:
         self._research_delivery_after_id = None
 
+        delivery_visit = self._visit
         try:
             can_deliver = bool(
                 self.application is not None
@@ -5852,16 +5915,11 @@ class MaironDesktopApp:
 
                 if result is not None:
                     self._handle_turn_result(
-                        result
+                        result, delivery_visit=delivery_visit,
                     )
 
-        except Exception as exc:
-            self._record_diagnostic_event(
-                "[Research] Delivery poll failed: "
-                + str(
-                    exc
-                )
-            )
+        except Exception:
+            self._delivery_failed(delivery_visit)
 
         finally:
             try:
@@ -5875,6 +5933,9 @@ class MaironDesktopApp:
             except tk.TclError:
                 self._research_delivery_after_id = None
 
+    @_presentation
+    def _delivery_failed(self, visit):
+        self._record_diagnostic_event(diag.Event("delivery_failed", diag.now()), visit)
     def _handle_event(
         self,
         event,
@@ -5894,19 +5955,12 @@ class MaironDesktopApp:
         )
 
         if kind == "agent_status":
-            self._record_diagnostic_event(
-                "[Desktop Agent] "
-                + (
-                    "connected"
-                    if payload
-                    else "unavailable"
-                )
-            )
+            self._observe_agent(payload, event[2] if len(event) > 2 else None)
 
             if payload:
                 self.agent_label.config(
                     text=(
-                        "●  Desktop Agent: connected"
+                        "●  Agent startup: reached"
                     ),
                     fg=self.theme[
                         "success"
@@ -5916,7 +5970,7 @@ class MaironDesktopApp:
             else:
                 self.agent_label.config(
                     text=(
-                        "●  Desktop Agent: unavailable"
+                        "●  Agent startup: unavailable"
                     ),
                     fg=self.theme[
                         "danger"
@@ -5924,28 +5978,27 @@ class MaironDesktopApp:
                 )
 
         elif kind == "application_ready":
+            self._revoke_diagnostics()
+            self._config_owner = self._config_sample = None
             self.application = payload
+            self._title_owner = event[2] if len(event) > 2 else None
 
             status = (
                 self.application.session_status()
             )
 
             cloud_text = (
-                "Cloud ready"
+                "Cloud client present"
                 if status[
                     "cloud_available"
                 ]
-                else "Local only"
+                else "Cloud client absent"
             )
 
             self.model_label.config(
                 text=(
-                    "Local: "
-                    + str(
-                        status[
-                            "local_model"
-                        ]
-                    )
+                    "Configured: "
+                    + diag.model_category(status["local_model"])
                     + "\n"
                     + cloud_text
                 ),
@@ -5982,6 +6035,7 @@ class MaironDesktopApp:
                 or ""
             )
 
+            self._bind_diagnostics(status)
             self._refresh_recent_chats()
             self.input.focus_set()
 
@@ -6025,7 +6079,8 @@ class MaironDesktopApp:
             )
 
             self._handle_turn_result(
-                payload
+                payload, ticket=event[2] if len(event) > 2 else None,
+                notices=event[3] if len(event) > 3 else (),
             )
 
         elif kind == "voice_transcript":
@@ -6087,6 +6142,7 @@ class MaironDesktopApp:
                 args=(
                     transcript,
                     "voice",
+                    self._new_ticket(),
                 ),
                 daemon=True,
             ).start()
@@ -6186,38 +6242,15 @@ class MaironDesktopApp:
             self.input.focus_set()
 
         elif kind == "debug":
-            text = str(
-                payload
-                or ""
-            )
-
-            self._record_diagnostic_event(
-                text
-            )
-
-            # When launched from VS Code/PowerShell this keeps application-
-            # service/Core diagnostics visible. pythonw.exe simply has no
-            # console to display them, which is harmless.
-            try:
-                print(
-                    text
-                )
-
-            except Exception:
-                pass
-
-            if text.startswith(
-                "[Session] Semantic title:"
-            ):
+            # A private completion signal, never a message parser.
+            if (payload is _TITLE_APPLIED and len(event) == 3 and event[2] is not None
+                    and event[2] is getattr(self, "_title_owner", None)):
+                try:
+                    print("[Session] Semantic title: applied.")
+                except (OSError, ValueError, AttributeError):
+                    pass
                 self._refresh_current_chat_title()
                 self._refresh_recent_chats()
-
-            elif text.startswith(
-                "[Core]"
-            ):
-                self.status_label.config(
-                    text=text
-                )
 
     # --------------------------------------------------
     # Result rendering
@@ -6226,10 +6259,8 @@ class MaironDesktopApp:
     def _handle_turn_result(
         self,
         result: ApplicationTurn,
+        *, ticket=None, notices=(), delivery_visit=None,
     ) -> None:
-        self._update_turn_diagnostics(
-            result
-        )
 
         if result.status in {
             "cloud_approval_required",
@@ -6264,19 +6295,21 @@ class MaironDesktopApp:
                 ],
             )
 
+            self._update_turn_diagnostics(result, ticket, notices, delivery_visit)
             return
 
         if result.answer:
-            if result.status == "system":
-                self._append_system_message(
-                    result.answer
-                )
+            try:
+                if result.status == "system":
+                    self._append_system_message(result.answer)
+                else:
+                    self._append_mairon_message(result.answer)
+            except Exception:
+                if ticket is not None and ticket is self._ticket:
+                    self._ticket = None
+                raise
 
-            else:
-                self._append_mairon_message(
-                    result.answer
-                )
-
+        self._update_turn_diagnostics(result, ticket, notices, delivery_visit)
         try:
             self._refresh_current_chat_title()
             self._refresh_recent_chats()
@@ -6305,17 +6338,6 @@ class MaironDesktopApp:
             )
         except Exception:
             pass
-
-        if (
-            result.response_seconds
-            is not None
-        ):
-            self.timing_label.config(
-                text=(
-                    "Response "
-                    f"{result.response_seconds:.2f}s"
-                )
-            )
 
         if (
             result.channel == "voice"
@@ -6631,6 +6653,8 @@ class MaironDesktopApp:
     def _on_close(
         self,
     ) -> None:
+        self._closing_diagnostics = True
+        self._revoke_diagnostics()
         self._hide_thinking()
 
         if self._research_delivery_after_id is not None:

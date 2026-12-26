@@ -749,12 +749,35 @@ class ShadowIntegrationTests(unittest.TestCase):
                 operands="23|19", display_expression="23 + 19").evidence,
             path="neutral.core_result",
         )
-        path, method = _method_node("desktop_app.py", "MaironDesktopApp", "_record_diagnostic_event")
-        desktop = SimpleNamespace(_diagnostic_events=[], diagnostics_visible=False)
-        namespace = {"MAX_DIAGNOSTIC_EVENTS": 12}
-        _execute_fragment(path, [method], namespace)
-        namespace["_record_diagnostic_event"](desktop, record.event)
-        self.assertEqual(desktop._diagnostic_events, [record.event])
+        produced = []
+        emit_shadow_record(record, produced.append)
+        self.assertEqual(produced, [record.event])
+        from collections import deque
+        from phase13_1_fixtures import offline_modules
+        from diagnostic_projection import Window, Overview, Projection, now
+        modules = offline_modules()
+        desktop = modules.ui.MaironDesktopApp.__new__(modules.ui.MaironDesktopApp)
+        desktop._init_diagnostics()
+        desktop.application = desktop._diagnostic_owner = SimpleNamespace(session_id="a" * 32)
+        desktop.current_session_id = desktop._selection = desktop.application.session_id
+        desktop._visit = object()
+        desktop._window = Window()
+        captured = desktop._request_events.buffer = deque(maxlen=10)
+        modules.app.emit_shadow_record(record, desktop._capture_event)
+        for event in captured:
+            desktop._record_diagnostic_event(event, desktop._visit)
+        self.assertEqual([e for e, _ in desktop._window.events], list(captured))
+        projection = Projection(Overview(), desktop._window, now())
+        while not projection.advance():
+            pass
+        payload, visible = projection.finish(now())
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].category, "shadow")
+        self.assertEqual(captured[0].status, record.metadata["status"].upper())
+        self.assertEqual(captured[0].origin, record.origin.value)
+        self.assertIn(captured[0].display(), visible)
+        self.assertNotIn(record.path, visible)
+        self.assertNotIn(record.path.encode(), payload)
 
     def test_all_invariant_identifiers_survive_existing_desktop_event_limit(self):
         invariants = (
@@ -768,16 +791,39 @@ class ShadowIntegrationTests(unittest.TestCase):
             reasons=("private detail",), violated_invariants=invariants,
         )
         record = AcceptanceShadowRecord("x" * 48, CandidateOrigin.DETERMINISTIC_FALLBACK, decision)
-        path, method = _method_node("desktop_app.py", "MaironDesktopApp", "_record_diagnostic_event")
-        desktop = SimpleNamespace(_diagnostic_events=[], diagnostics_visible=False)
-        namespace = {"MAX_DIAGNOSTIC_EVENTS": 12}
-        _execute_fragment(path, [method], namespace)
-        emit_shadow_record(record, lambda event: namespace["_record_diagnostic_event"](desktop, event))
-        self.assertEqual(desktop._diagnostic_events, list(record.events))
-        self.assertTrue(all(len(event) <= 180 for event in desktop._diagnostic_events))
-        observed = ",".join(event.split(": ", 2)[2] for event in desktop._diagnostic_events[1:])
-        self.assertEqual(set(observed.split(",")), set(invariants))
-        self.assertNotIn("private", "\n".join(desktop._diagnostic_events))
+        produced = []
+        emit_shadow_record(record, produced.append)
+        self.assertEqual(produced, list(record.events))
+        self.assertTrue(all(len(event) <= 180 for event in produced))
+        self.assertNotIn("private", "\n".join(produced))
+        from collections import deque
+        from phase13_1_fixtures import offline_modules
+        from diagnostic_projection import Window, Overview, Projection, now
+        modules = offline_modules()
+        desktop = modules.ui.MaironDesktopApp.__new__(modules.ui.MaironDesktopApp)
+        desktop._init_diagnostics()
+        desktop.application = desktop._diagnostic_owner = SimpleNamespace(session_id="a" * 32)
+        desktop.current_session_id = desktop._selection = desktop.application.session_id
+        desktop._visit = object()
+        desktop._window = Window()
+        captured = desktop._request_events.buffer = deque(maxlen=10)
+        modules.app.emit_shadow_record(record, desktop._capture_event)
+        for event in captured:
+            desktop._record_diagnostic_event(event, desktop._visit)
+        self.assertEqual([e for e, _ in desktop._window.events], list(captured))
+        projection = Projection(Overview(), desktop._window, now())
+        while not projection.advance():
+            pass
+        payload, visible = projection.finish(now())
+        self.assertEqual(len(captured), len(record.events))
+        self.assertEqual(captured[0].status, "REJECTED")
+        self.assertTrue(all(e.category == "shadow" and len(e.display()) <= 180 for e in captured))
+        self.assertEqual(tuple(code for e in captured for code in e.invariants), invariants)
+        for code in invariants:
+            self.assertIn(code, visible)
+        for secret in ("private", record.path):
+            self.assertNotIn(secret, visible)
+            self.assertNotIn(secret.encode(), payload)
 
 
 if __name__ == "__main__":
