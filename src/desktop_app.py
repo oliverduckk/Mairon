@@ -9,6 +9,7 @@ import sys
 import threading
 from collections import deque
 from functools import wraps
+import weakref
 from typing import NamedTuple
 
 import diagnostic_projection as diag
@@ -34,7 +35,10 @@ from mairon_theme import (
     CORNER_RADIUS,
     FONT_PREFERENCES,
     MAIRON_THEME,
+    contrast,
+    resolve_palette,
 )
+from theme_editor import ThemeController
 from research.research_delivery import (
     is_research_delivery_turn,
 )
@@ -124,6 +128,208 @@ DWMWCP_ROUND = 2
 MAIRON_DWM_CAPTION_COLOR = 0x002F1B1A   # #1A1B2F
 MAIRON_DWM_TEXT_COLOR = 0x006349D4      # #D44963
 MAIRON_DWM_BORDER_COLOR = 0x00573134    # #343157
+
+
+class _PaintBinding:
+    """A style with no cached text, operation, or comparison of colour values."""
+
+    def __init__(self, widget, roles):
+        self.widget = weakref.ref(widget)
+        self.roles = roles
+        self.applied = None
+        self.previous = self.next = None
+
+    def paint(self, palette):
+        widget = self.widget()
+        if widget is None:
+            return
+        options = {option: palette[role] for option, role in self.roles.items()}
+        if hasattr(widget, "_paint_roles"):
+            widget._paint_roles(palette, options)
+        elif options != self.applied:
+            # Avoid invalidating unchanged text, native menus and layout.
+            # A failed configure must also invalidate this cache for rollback.
+            self.applied = None
+            widget.configure(**options)
+            self.applied = options
+
+
+class _ThemePaints:
+    """One Tk pass per generation with constant-time registration and removal."""
+
+    def __init__(self, root, palette):
+        self.root = root
+        self.palette = palette
+        self.complete = palette.copy()
+        self.head = self.tail = self.cursor = None
+        self.generation = self.count = 0
+        self.after_id = self.done = None
+        self.closed = False
+        self.failed_surface = None
+        self.restoring = False
+
+    def register(self, widget, roles):
+        item = widget._paint_binding = _PaintBinding(widget, roles)
+        item.previous = self.tail
+        if self.tail is None:
+            self.head = item
+        else:
+            self.tail.next = item
+        self.tail = item
+        self.count += 1
+        widget.bind("<Destroy>", lambda event: self.remove(item)
+                    if event.widget is item.widget() else None, add="+")
+        item.paint(self.palette)
+
+    def remove(self, item):
+        if item is self.cursor:
+            self.cursor = item.next
+        if item is self.head:
+            self.head = item.next
+        else:
+            item.previous.next = item.next
+        if item is self.tail:
+            self.tail = item.previous
+        else:
+            item.next.previous = item.previous
+        self.count -= 1
+        item.previous = item.next = None
+
+    def cancel(self):
+        self.generation += 1
+        if self.after_id is not None:
+            self.root.after_cancel(self.after_id)
+        self.after_id = self.done = self.cursor = None
+
+    def start(self, roles, done):
+        if self.closed:
+            return
+        self.cancel()
+        self.restoring = False
+        self.failed_surface = None
+        self.done = done
+        self.palette.update(roles)
+        self.cursor = self.head
+        self.schedule()
+
+    def schedule(self):
+        generation = self.generation
+        # A title or layout callback can flush Tk idle work synchronously.
+        # Use a timer so that it cannot drain an entire repaint recursively.
+        self.after_id = self.root.after(1, lambda: self.step(generation))
+
+    def step(self, generation):
+        if self.closed or generation != self.generation:
+            return
+        self.after_id = None
+        deadline = time.monotonic() + 0.004
+        for _ in range(32):
+            if self.cursor is None or time.monotonic() >= deadline:
+                break
+            current = self.cursor
+            self.cursor = current.next
+            try:
+                current.paint(self.palette)
+            except Exception:
+                # This callback has no authority beyond painting one widget.
+                if self.closed or generation != self.generation:
+                    return
+                if not self.restoring:
+                    self.failed_surface = type(current.widget()).__name__
+                    self.restoring = True
+                    self.palette.update(self.complete)
+                    self.cursor = self.head
+                    break
+                # Restore all remaining widgets even if one rejects both palettes.
+            if self.closed or generation != self.generation:
+                return
+        if self.cursor is not None:
+            self.schedule()
+            return
+        callback, self.done = self.done, None
+        if not self.restoring:
+            self.complete = self.palette.copy()
+        callback(not self.restoring)
+
+    def close(self):
+        self.closed = True
+        self.cancel()
+
+
+class _DecisionButton(tk.Button):
+    """Keep the same decision command and hit area through disabled transitions."""
+
+    def _state_colours(self, palette, options, state):
+        if state == "disabled":
+            options.update(bg=palette["disabled_bg"], disabledforeground=palette["disabled"],
+                           highlightbackground=palette["edge"], relief="sunken", cursor="arrow")
+        else:
+            options.update(relief="flat", cursor="hand2")
+        return options
+
+    def _paint_roles(self, palette, options):
+        super().configure(**self._state_colours(palette, options, self["state"]))
+
+    def configure(self, cnf=None, **kwargs):
+        if isinstance(cnf, dict):
+            kwargs = {**cnf, **kwargs}
+            cnf = None
+        if cnf is None and "state" in kwargs and hasattr(self, "_paint_binding"):
+            palette = self.winfo_toplevel()._theme_paints.palette
+            roles = self._paint_binding.roles
+            options = {key: palette[role] for key, role in roles.items()}
+            options.update(kwargs)
+            kwargs = self._state_colours(palette, options, kwargs["state"])
+        return super().configure(cnf, **kwargs)
+
+    config = configure
+
+
+def _skin(widget, **roles):
+    """Resolve explicit roles now and on every subsequent palette change."""
+    paints = getattr(widget.master.winfo_toplevel() if isinstance(widget, tk.Menu)
+                     else widget.winfo_toplevel(), "_theme_paints", None)
+    if paints is None:
+        return widget
+    if isinstance(widget, (tk.Entry, tk.Text)):
+        roles.update(selectbackground="selection", selectforeground="selection_text",
+                     insertbackground="caret", highlightcolor="focus",
+                     highlightbackground=roles["bg"])
+        if isinstance(widget, tk.Text):
+            roles["inactiveselectbackground"] = "selection"
+        widget.configure(highlightthickness=1, takefocus=True)
+    elif isinstance(widget, tk.Button):
+        roles.update(activebackground="surface_hover", activeforeground="on_hover",
+                     disabledforeground="on_accent" if roles["bg"] == "accent" else "disabled",
+                     highlightcolor="focus", highlightbackground="surface")
+        widget.configure(highlightthickness=2)
+    elif isinstance(widget, tk.Menu):
+        roles.update(bg="surface", fg="text_primary", disabledforeground="disabled",
+                     activebackground="surface_hover", activeforeground="on_hover")
+    paints.register(widget, roles)
+    return widget
+
+
+def _foreground(widget, palette, role, **options):
+    binding = getattr(widget, "_paint_binding", None)
+    if isinstance(binding, _PaintBinding):
+        binding.roles["fg"] = role
+        binding.applied = None
+    widget.config(fg=palette[role], **options)
+
+
+def _keyboard_action(label, command):
+    label.configure(takefocus=True, highlightthickness=2)
+    binding = label._paint_binding
+    binding.roles.update(highlightcolor="focus", highlightbackground=binding.roles["bg"])
+    binding.paint(label.winfo_toplevel()._theme_paints.palette)
+
+    def activate(event):
+        command()
+        return "break"
+
+    label.bind("<Return>", activate)
+    label.bind("<space>", activate)
 
 
 def _clamp_sidebar_width(
@@ -302,7 +508,7 @@ def _rounded_rectangle(
         y2,
         fill=fill,
         outline="",
-        tags=tags,
+        tags=(tags, "body") if tags else None,
     )
 
     canvas.create_rectangle(
@@ -312,7 +518,7 @@ def _rounded_rectangle(
         y2 - radius,
         fill=fill,
         outline="",
-        tags=tags,
+        tags=(tags, "body") if tags else None,
     )
 
     for left, top, start in (
@@ -347,7 +553,7 @@ def _rounded_rectangle(
             style="pieslice",
             fill=fill,
             outline="",
-            tags=tags,
+            tags=(tags, "body") if tags else None,
         )
 
     if (
@@ -364,7 +570,7 @@ def _rounded_rectangle(
             style="arc",
             outline=outline,
             width=width,
-            tags=tags,
+            tags=(tags, "corners") if tags else None,
         )
 
         canvas.create_arc(
@@ -377,7 +583,7 @@ def _rounded_rectangle(
             style="arc",
             outline=outline,
             width=width,
-            tags=tags,
+            tags=(tags, "corners") if tags else None,
         )
 
         canvas.create_arc(
@@ -390,7 +596,7 @@ def _rounded_rectangle(
             style="arc",
             outline=outline,
             width=width,
-            tags=tags,
+            tags=(tags, "corners") if tags else None,
         )
 
         canvas.create_arc(
@@ -403,7 +609,7 @@ def _rounded_rectangle(
             style="arc",
             outline=outline,
             width=width,
-            tags=tags,
+            tags=(tags, "corners") if tags else None,
         )
 
         canvas.create_line(
@@ -413,7 +619,7 @@ def _rounded_rectangle(
             y1,
             fill=outline,
             width=width,
-            tags=tags,
+            tags=(tags, "edges") if tags else None,
         )
 
         canvas.create_line(
@@ -423,7 +629,7 @@ def _rounded_rectangle(
             y2,
             fill=outline,
             width=width,
-            tags=tags,
+            tags=(tags, "edges") if tags else None,
         )
 
         canvas.create_line(
@@ -433,7 +639,7 @@ def _rounded_rectangle(
             y2 - radius,
             fill=outline,
             width=width,
-            tags=tags,
+            tags=(tags, "edges") if tags else None,
         )
 
         canvas.create_line(
@@ -443,7 +649,7 @@ def _rounded_rectangle(
             y2 - radius,
             fill=outline,
             width=width,
-            tags=tags,
+            tags=(tags, "edges") if tags else None,
         )
 
 
@@ -525,27 +731,7 @@ class RoundedPanel(
             ),
         )
 
-        self.delete(
-            "rounded_shape"
-        )
-
-        _rounded_rectangle(
-            self,
-            1,
-            1,
-            width - 2,
-            height - 2,
-            radius=self._radius,
-            fill=self._fill,
-            outline=self._outline,
-            width=1,
-            tags="rounded_shape",
-        )
-
-        self.tag_lower(
-            "rounded_shape"
-        )
-
+        self._paint_shape(width, height)
         inset = (
             self._padding
             + 10
@@ -575,6 +761,34 @@ class RoundedPanel(
                     * 2
                 ),
             ),
+        )
+
+    def _paint_roles(self, palette, options):
+        self._fill, self._outline = options["fill"], options["outline"]
+        self.configure(bg=palette["app_bg"])
+        self.inner.configure(bg=self._fill)
+        self._paint_shape(self.winfo_width(), self.winfo_height())
+
+    def _paint_shape(self, width, height):
+        self.delete(
+            "rounded_shape"
+        )
+
+        _rounded_rectangle(
+            self,
+            1,
+            1,
+            width - 2,
+            height - 2,
+            radius=self._radius,
+            fill=self._fill,
+            outline=self._outline,
+            width=1,
+            tags="rounded_shape",
+        )
+
+        self.tag_lower(
+            "rounded_shape"
         )
 
 
@@ -669,9 +883,31 @@ class RoundedIconButton(
             self._on_click,
         )
 
-        self._draw(
-            self._normal_bg
-        )
+        self._hovering = self._focused = False
+        self._palette = resolve_palette()
+        self.configure(takefocus=self._enabled)
+        self.bind("<FocusIn>", lambda event: self._focus_changed(True))
+        self.bind("<FocusOut>", lambda event: self._focus_changed(False))
+        self.bind("<space>", self._on_click)
+        self.bind("<Return>", self._on_click)
+        self._redraw_icon()
+
+    def _focus_changed(self, focused):
+        self._focused = focused
+        self._redraw_icon()
+
+    def _paint_roles(self, palette, options):
+        self._palette = palette
+        self.configure(bg=palette["surface"])
+        self.set_palette(**options)
+
+    def _redraw_icon(self):
+        if not self._enabled:
+            self._draw(self._palette["disabled_bg"])
+        elif self._hovering:
+            self._draw(self._hover_bg)
+        else:
+            self._draw(self._normal_bg)
 
     def _draw(
         self,
@@ -689,40 +925,45 @@ class RoundedIconButton(
             self._height - 2,
             radius=self._radius,
             fill=fill,
-            outline=self._border,
-            width=1,
+            outline=self._palette["focus"] if self._focused else self._border,
+            width=2 if self._focused else 1,
         )
+
+        glyph = (self._palette["disabled"] if not self._enabled
+                 else self._palette["on_hover"] if self._hovering else self._fg)
+        if self._focused:
+            # The outer stroke contrasts with the parent. The inner stroke
+            # remains visible even if the action fill is the focus colour.
+            _rounded_rectangle(
+                self, 4, 4, self._width - 5, self._height - 5,
+                radius=self._radius - 3, fill="", outline=glyph, width=1,
+            )
 
         self.create_text(
             self._width // 2,
             self._height // 2,
             text=self._button_text,
-            fill=(
-                self._fg
-                if self._enabled
-                else MAIRON_THEME[
-                    "text_muted"
-                ]
-            ),
+            fill=glyph,
             font=self._font,
         )
+        if not self._enabled:
+            self.create_line(self._width // 2 - 5, self._height - 6,
+                             self._width // 2 + 5, self._height - 6,
+                             fill=self._palette["disabled_marker"], width=2)
 
     def _on_enter(
         self,
         event,
     ) -> None:
-        if self._enabled:
-            self._draw(
-                self._hover_bg
-            )
+        self._hovering = True
+        self._redraw_icon()
 
     def _on_leave(
         self,
         event,
     ) -> None:
-        self._draw(
-            self._normal_bg
-        )
+        self._hovering = False
+        self._redraw_icon()
 
     def _on_click(
         self,
@@ -752,9 +993,8 @@ class RoundedIconButton(
             ),
         )
 
-        self._draw(
-            self._normal_bg
-        )
+        self.configure(takefocus=self._enabled)
+        self._redraw_icon()
 
     def set_palette(
         self,
@@ -784,9 +1024,7 @@ class RoundedIconButton(
                 border
             )
 
-        self._draw(
-            self._normal_bg
-        )
+        self._redraw_icon()
 
 
 class RoundedMessageBubble(
@@ -1022,6 +1260,7 @@ class RoundedMessageBubble(
             self.message_text,
             tearoff=0,
         )
+        _skin(self._message_context_menu)
 
         self._message_context_menu.add_command(
             label="Copy",
@@ -1056,7 +1295,7 @@ class RoundedMessageBubble(
         """
 
         available = max(
-            220,
+            96,
             int(
                 available_width
             )
@@ -1221,8 +1460,8 @@ class RoundedMessageBubble(
         self,
     ) -> None:
         try:
-            self.message_text.update_idletasks()
-
+            # This already runs at idle after the text widget is resized.
+            # Pumping idle work here recursively enters every other bubble.
             count = self.message_text.count(
                 "1.0",
                 "end-1c",
@@ -1283,8 +1522,8 @@ class RoundedMessageBubble(
         self,
         event=None,
     ) -> None:
-        self.update_idletasks()
-
+        # A later geometry negotiation emits its own Configure event.
+        # Read the current requested height without nesting the Tk event loop.
         requested = (
             self.inner.winfo_reqheight()
             + 28
@@ -1302,6 +1541,40 @@ class RoundedMessageBubble(
             )
 
         self._redraw()
+
+    def _paint_roles(self, palette, options):
+        fill, outline = options["fill"], options["outline"]
+        body = (fill, options["speaker_color"], options["text_color"],
+                palette["selection"], palette["selection_text"], palette["caret"],
+                palette["focus"], palette["app_bg"])
+        # An outline edit should not trigger a new text layout for every row.
+        if body != getattr(self, "_body_colours", None):
+            self._body_colours = None
+            self.configure(bg=palette["app_bg"])
+            self.inner.configure(bg=fill)
+            self.speaker_label.configure(bg=fill, fg=options["speaker_color"])
+            self.message_text.configure(
+                bg=fill, fg=options["text_color"], selectbackground=palette["selection"],
+                selectforeground=palette["selection_text"], insertbackground=palette["caret"],
+                inactiveselectbackground=palette["selection"], highlightbackground=fill,
+                highlightcolor=palette["focus"], highlightthickness=1,
+            )
+            self._body_colours = body
+        # Geometry owns shape construction. A palette update only changes
+        # colours on the existing canvas items, preserving their z-order.
+        if fill != self._fill:
+            self.itemconfigure("body", fill=fill)
+            self._fill = fill
+        if outline != self._outline:
+            previous = self._outline
+            try:
+                self.itemconfigure("corners", outline=outline)
+                self.itemconfigure("edges", fill=outline)
+            except tk.TclError:
+                self.itemconfigure("corners", outline=previous)
+                self.itemconfigure("edges", fill=previous)
+                raise
+            self._outline = outline
 
     def _redraw(
         self,
@@ -1375,6 +1648,8 @@ class ThemedScrollbar(
         )
 
         self.command = command
+        if "thumb" not in theme:
+            theme = resolve_palette(theme)
         self.theme = theme
         self._first = 0.0
         self._last = 1.0
@@ -1405,6 +1680,11 @@ class ThemedScrollbar(
             "<B1-Motion>",
             self._on_drag,
         )
+        _skin(self, bg="app_bg")
+
+    def _paint_roles(self, palette, options):
+        self.configure(**options)
+        self._redraw()
 
     def set(
         self,
@@ -1582,15 +1862,7 @@ class ThemedScrollbar(
         ] >= 0.999:
             return
 
-        fill = (
-            self.theme[
-                "surface_hover"
-            ]
-            if self._hovering
-            else self.theme[
-                "border"
-            ]
-        )
+        fill = self.theme["text_primary"] if self._hovering else self.theme["thumb"]
 
         _rounded_rectangle(
             self,
@@ -1768,7 +2040,8 @@ class ScrollableChat(
             ],
         )
 
-        self.theme = theme
+        self.theme = theme if "thumb" in theme else resolve_palette(theme)
+        _skin(self, bg="app_bg")
         self.font_family = (
             font_family
         )
@@ -1777,13 +2050,11 @@ class ScrollableChat(
 
         self.canvas = tk.Canvas(
             self,
-            bg=theme[
-                "app_bg"
-            ],
             highlightthickness=0,
             bd=0,
             yscrollincrement=32,
         )
+        _skin(self.canvas, bg="app_bg")
 
         self.canvas.pack(
             side="left",
@@ -1817,10 +2088,8 @@ class ScrollableChat(
 
         self.inner = tk.Frame(
             self.canvas,
-            bg=theme[
-                "app_bg"
-            ],
         )
+        _skin(self.inner, bg="app_bg")
 
         self._window = (
             self.canvas.create_window(
@@ -2022,10 +2291,8 @@ class ScrollableChat(
 
         row = tk.Frame(
             self.inner,
-            bg=self.theme[
-                "app_bg"
-            ],
         )
+        _skin(row, bg="app_bg")
 
         row.pack(
             fill="x",
@@ -2037,12 +2304,6 @@ class ScrollableChat(
             label = tk.Label(
                 row,
                 text=message,
-                bg=self.theme[
-                    "app_bg"
-                ],
-                fg=self.theme[
-                    "text_muted"
-                ],
                 justify="left",
                 anchor="w",
                 wraplength=700,
@@ -2051,6 +2312,10 @@ class ScrollableChat(
                     9,
                 ),
             )
+            _skin(label, bg="app_bg", fg="muted")
+            row.bind("<Configure>", lambda event: label.configure(
+                wraplength=max(24, min(700, event.width - 18))
+            ))
 
             label.pack(
                 anchor="w",
@@ -2076,7 +2341,7 @@ class ScrollableChat(
                     "border"
                 ],
                 speaker_color=self.theme[
-                    "text_secondary"
+                    "secondary"
                 ],
                 text_color=self.theme[
                     "text_primary"
@@ -2088,6 +2353,7 @@ class ScrollableChat(
                 min_width=180,
                 radius=18,
             )
+            _skin(bubble, fill="surface_hover", outline="border", speaker_color="secondary", text_color="text_primary")
 
             bubble.pack(
                 side="right",
@@ -2123,7 +2389,7 @@ class ScrollableChat(
                     "border"
                 ],
                 speaker_color=self.theme[
-                    "accent"
+                    "accent_text"
                 ],
                 text_color=self.theme[
                     "text_primary"
@@ -2135,6 +2401,7 @@ class ScrollableChat(
                 min_width=210,
                 radius=18,
             )
+            _skin(bubble, fill="surface", outline="border", speaker_color="accent_text", text_color="text_primary")
 
             bubble.pack(
                 side="left",
@@ -2293,14 +2560,14 @@ class DesktopAgentProcessManager:
 
 
 class MaironDesktopApp:
+
     def __init__(
         self,
         root: tk.Tk,
     ):
         self.root = root
-        self.theme = dict(
-            MAIRON_THEME
-        )
+        self.theme_controller = ThemeController(root, self._preview_theme)
+        self.theme = dict(self.theme_controller.roles)
 
         self.font_family = (
             _pick_font_family(
@@ -2380,6 +2647,7 @@ class MaironDesktopApp:
 
         self._init_diagnostics()
         self._build_ui()
+        self.theme_controller.cancel_paint = self.theme_paints.cancel
 
         if self.native_windows_chrome:
             self.root.bind(
@@ -2387,10 +2655,7 @@ class MaironDesktopApp:
                 self._on_window_map,
             )
 
-            self.root.after(
-                80,
-                self._apply_windows_titlebar_theme,
-            )
+            self._schedule_chrome(80, self._apply_windows_titlebar_theme)
 
         self._append_system_message(
             "Starting Mairon..."
@@ -2398,9 +2663,7 @@ class MaironDesktopApp:
 
         self._set_status(
             "Starting",
-            self.theme[
-                "warning"
-            ],
+            "warning_text",
         )
 
         threading.Thread(
@@ -2420,6 +2683,11 @@ class MaironDesktopApp:
     def _build_ui(
         self,
     ) -> None:
+        self.theme.update(resolve_palette(self.theme))
+        self.theme_paints = self.root._theme_paints = _ThemePaints(self.root, self.theme)
+        self.native_theme_results = {}
+        self._chrome_after = None
+        _skin(self.root, bg="app_bg")
         self.root.grid_rowconfigure(
             0,
             weight=1,
@@ -2437,10 +2705,8 @@ class MaironDesktopApp:
     ) -> None:
         body = tk.Frame(
             self.root,
-            bg=self.theme[
-                "app_bg"
-            ],
         )
+        _skin(body, bg="app_bg")
 
         body.grid(
             row=0,
@@ -2462,9 +2728,6 @@ class MaironDesktopApp:
         panes = tk.PanedWindow(
             body,
             orient=tk.HORIZONTAL,
-            bg=self.theme[
-                "app_bg"
-            ],
             bd=0,
             borderwidth=0,
             relief="flat",
@@ -2475,11 +2738,12 @@ class MaironDesktopApp:
             showhandle=False,
             opaqueresize=False,
             proxybackground=self.theme[
-                "accent"
+                "focus"
             ],
             proxyborderwidth=0,
             proxyrelief="flat",
         )
+        _skin(panes, bg="app_bg", proxybackground="focus")
         panes.grid(
             row=0,
             column=0,
@@ -2532,13 +2796,15 @@ class MaironDesktopApp:
     ) -> None:
         sidebar = tk.Frame(
             parent,
-            bg=self.theme[
-                "surface"
-            ],
             width=self.sidebar_width,
         )
+        _skin(sidebar, bg="surface")
 
         self.sidebar = sidebar
+
+        # Large Tk fonts share the same 600 px minimum client height.
+        # Reclaim vertical padding for history without reducing hit targets.
+        compact = sidebar.winfo_fpixels("1i") > 110
 
         if manage_geometry:
             sidebar.grid(
@@ -2556,10 +2822,8 @@ class MaironDesktopApp:
         # when vertical space gets tight it shrinks before footer controls do.
         sidebar_footer = tk.Frame(
             sidebar,
-            bg=self.theme[
-                "surface"
-            ],
         )
+        _skin(sidebar_footer, bg="surface")
         sidebar_footer.pack(
             side="bottom",
             fill="x",
@@ -2568,29 +2832,18 @@ class MaironDesktopApp:
 
         heading = tk.Frame(
             sidebar,
-            bg=self.theme[
-                "surface"
-            ],
         )
+        _skin(heading, bg="surface")
 
         heading.pack(
             fill="x",
-            padx=18,
-            pady=(
-                20,
-                12,
-            ),
+            padx=10,
+            pady=(2, 1) if compact else (10, 6),
         )
 
-        tk.Label(
+        _skin(tk.Label(
             heading,
             text="M",
-            bg=self.theme[
-                "accent"
-            ],
-            fg=self.theme[
-                "text_primary"
-            ],
             width=2,
             height=1,
             font=(
@@ -2598,78 +2851,55 @@ class MaironDesktopApp:
                 13,
                 "bold",
             ),
-        ).pack(
+        ), bg="accent", fg="on_accent").pack(
             side="left",
         )
 
         brand_text = tk.Frame(
             heading,
-            bg=self.theme[
-                "surface"
-            ],
         )
+        _skin(brand_text, bg="surface")
 
         brand_text.pack(
             side="left",
             padx=10,
         )
 
-        tk.Label(
+        _skin(tk.Label(
             brand_text,
             text="Mairon",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_primary"
-            ],
             font=(
                 self.font_family,
                 13,
                 "bold",
             ),
-        ).pack(
+        ), bg="surface", fg="text_primary").pack(
             anchor="w"
         )
 
-        tk.Label(
+        _skin(tk.Label(
             brand_text,
             text="Personal AI",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 8,
             ),
-        ).pack(
+        ), bg="surface", fg="muted").pack(
             anchor="w"
         )
 
-        tk.Label(
+        _skin(tk.Label(
             sidebar,
             text="WORKSPACE",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 9,
                 "bold",
             ),
-        ).pack(
+        ), bg="surface", fg="muted").pack(
             anchor="w",
-            padx=20,
-            pady=(
-                18,
-                6,
-            ),
+            padx=12,
+            pady=(1, 1) if compact else (6, 4),
         )
 
         self._sidebar_item(
@@ -2684,27 +2914,18 @@ class MaironDesktopApp:
             selected=True,
         )
 
-        tk.Label(
+        _skin(tk.Label(
             sidebar,
             text="CHATS",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 9,
                 "bold",
             ),
-        ).pack(
+        ), bg="surface", fg="muted").pack(
             anchor="w",
-            padx=20,
-            pady=(
-                14,
-                6,
-            ),
+            padx=12,
+            pady=(1, 1) if compact else (6, 4),
         )
 
         self._history_search_placeholder = "Search chats..."
@@ -2716,38 +2937,24 @@ class MaironDesktopApp:
 
         search_shell = tk.Frame(
             sidebar,
-            bg=self.theme[
-                "surface_hover"
-            ],
             highlightthickness=1,
-            highlightbackground=self.theme[
-                "border"
-            ],
         )
+        _skin(search_shell, bg="surface_hover", highlightbackground="edge")
 
         search_shell.pack(
             fill="x",
-            padx=14,
-            pady=(
-                0,
-                8,
-            ),
+            padx=6,
+            pady=(0, 2 if compact else 8),
         )
 
-        tk.Label(
+        _skin(tk.Label(
             search_shell,
             text="⌕",
-            bg=self.theme[
-                "surface_hover"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 11,
             ),
-        ).pack(
+        ), bg="surface_hover", fg="muted").pack(
             side="left",
             padx=(
                 8,
@@ -2758,15 +2965,6 @@ class MaironDesktopApp:
         self.history_search_entry = tk.Entry(
             search_shell,
             textvariable=self.history_search_var,
-            bg=self.theme[
-                "surface_hover"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
-            insertbackground=self.theme[
-                "text_primary"
-            ],
             relief="flat",
             bd=0,
             highlightthickness=0,
@@ -2775,6 +2973,7 @@ class MaironDesktopApp:
                 9,
             ),
         )
+        _skin(self.history_search_entry, bg="surface_hover", fg="muted")
 
         self.history_search_entry.pack(
             side="left",
@@ -2784,7 +2983,7 @@ class MaironDesktopApp:
                 0,
                 8,
             ),
-            pady=7,
+            pady=3 if compact else 7,
         )
 
         self.history_search_entry.bind(
@@ -2799,29 +2998,22 @@ class MaironDesktopApp:
 
         history_viewport = tk.Frame(
             sidebar,
-            bg=self.theme[
-                "surface"
-            ],
         )
+        _skin(history_viewport, bg="surface")
 
         history_viewport.pack(
             fill="both",
             expand=True,
-            pady=(
-                0,
-                6,
-            ),
+            pady=(0, 2 if compact else 6),
         )
 
         self.recent_chats_canvas = tk.Canvas(
             history_viewport,
-            bg=self.theme[
-                "surface"
-            ],
             bd=0,
             highlightthickness=0,
             relief="flat",
         )
+        _skin(self.recent_chats_canvas, bg="surface")
 
         self.recent_chats_canvas.pack(
             side="left",
@@ -2855,10 +3047,8 @@ class MaironDesktopApp:
 
         self.recent_chats_frame = tk.Frame(
             self.recent_chats_canvas,
-            bg=self.theme[
-                "surface"
-            ],
         )
+        _skin(self.recent_chats_frame, bg="surface")
 
         self._recent_chats_window = (
             self.recent_chats_canvas.create_window(
@@ -2898,60 +3088,40 @@ class MaironDesktopApp:
             suffix="soon",
         )
 
-        tk.Label(
+        _skin(tk.Label(
             sidebar_footer,
             text="SYSTEM",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 9,
                 "bold",
             ),
-        ).pack(
+        ), bg="surface", fg="muted").pack(
             anchor="w",
             padx=20,
-            pady=(
-                0,
-                6,
-            ),
+            pady=(0, 2 if compact else 6),
         )
 
         self.agent_label = tk.Label(
             sidebar_footer,
             text="●  Desktop Agent: checking",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 9,
             ),
             anchor="w",
         )
+        _skin(self.agent_label, bg="surface", fg="muted")
 
         self.agent_label.pack(
             fill="x",
-            padx=20,
-            pady=4,
+            padx=10,
+            pady=1 if compact else 4,
         )
 
         self.model_label = tk.Label(
             sidebar_footer,
             text="Local model: starting",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 9,
@@ -2960,47 +3130,78 @@ class MaironDesktopApp:
             justify="left",
             wraplength=180,
         )
+        _skin(self.model_label, bg="surface", fg="muted")
 
         self.model_label.pack(
             fill="x",
-            padx=20,
-            pady=(
-                4,
-                12,
-            ),
+            padx=10,
+            pady=(1, 1) if compact else (2, 5),
         )
+
+        def fit_status(event):
+            width = max(64, event.width - 26)
+            self.agent_label.configure(wraplength=width)
+            self.model_label.configure(wraplength=width)
+
+        sidebar.bind("<Configure>", fit_status, add="+")
 
         self._build_diagnostics_toggle(
             sidebar_footer
         )
 
-        self._sidebar_item(
+        self.themes_button = self._sidebar_item(
             sidebar_footer,
             "⚙  Themes",
-            suffix="future",
+            command=self._open_themes,
         )
 
-        tk.Label(
+        self.theme_notice = _skin(tk.Label(
+            sidebar_footer, anchor="w", font=(self.font_family, 8),
+        ), bg="surface", fg="warning_text")
+        if hasattr(self, "theme_controller"):
+            self.theme_controller.on_status = self._theme_status
+            self._theme_status()
+
+        _skin(tk.Label(
             sidebar_footer,
             text="v0.2-dev",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 7,
             ),
-        ).pack(
+        ), bg="surface", fg="muted").pack(
             anchor="w",
-            padx=20,
-            pady=(
-                6,
-                18,
-            ),
+            padx=14,
+            pady=(1, 1) if compact else (3, 5),
         )
+
+    def _theme_status(self):
+        notice = self.theme_controller.summary
+        if notice:
+            self.theme_notice.configure(text=notice)
+            self.theme_notice.pack(fill="x", padx=16)
+        else:
+            self.theme_notice.pack_forget()
+
+    def _open_themes(self):
+        if not hasattr(self, "theme_controller"):
+            self.theme_controller = ThemeController(self.root, self._preview_theme)
+            self.theme_controller.on_status = self._theme_status
+            self.theme_controller.cancel_paint = self.theme_paints.cancel
+        self.theme_controller.open()
+        self._theme_status()
+        editor = self.theme_controller.window
+        if editor is not None and not getattr(editor, "_chrome_bound", False):
+            editor.bind("<Map>", self._on_window_map, add="+")
+            editor._chrome_bound = True
+        self._schedule_chrome(20, self._apply_windows_titlebar_theme)
+
+    def _preview_theme(self, roles, done):
+        def presented(success):
+            self._apply_windows_titlebar_theme()
+            done(success)
+
+        self.theme_paints.start(roles, presented)
 
     def _build_diagnostics_toggle(
         self,
@@ -3008,16 +3209,14 @@ class MaironDesktopApp:
     ) -> None:
         row = tk.Frame(
             parent,
-            bg=self.theme[
-                "surface"
-            ],
             height=36,
             cursor="hand2",
         )
+        _skin(row, bg="surface")
 
         row.pack(
             fill="x",
-            padx=12,
+            padx=6,
             pady=(
                 0,
                 2,
@@ -3030,12 +3229,6 @@ class MaironDesktopApp:
         label = tk.Label(
             row,
             text="⌁  Diagnostics",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_secondary"
-            ],
             font=(
                 self.font_family,
                 9,
@@ -3043,39 +3236,36 @@ class MaironDesktopApp:
             anchor="w",
             cursor="hand2",
         )
+        _skin(label, bg="surface", fg="secondary")
         label.pack(
             side="left",
             fill="x",
             expand=True,
             padx=(
-                12,
                 4,
+                1,
             ),
         )
 
         state_label = tk.Label(
             row,
             text="off",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 8,
             ),
             cursor="hand2",
         )
+        _skin(state_label, bg="surface", fg="muted")
         state_label.pack(
             side="right",
-            padx=10,
+            padx=3,
         )
 
         self.diagnostics_toggle_row = row
         self.diagnostics_toggle_label = label
         self.diagnostics_toggle_state_label = state_label
+        _keyboard_action(label, self._toggle_diagnostics)
 
         for widget in (
             row,
@@ -3122,21 +3312,9 @@ class MaironDesktopApp:
         )
 
         if state_label is not None:
-            state_label.config(
-                text=(
-                    "on"
-                    if self.diagnostics_visible
-                    else "off"
-                ),
-                fg=(
-                    self.theme[
-                        "accent"
-                    ]
-                    if self.diagnostics_visible
-                    else self.theme[
-                        "text_muted"
-                    ]
-                ),
+            _foreground(
+                state_label, self.theme, "accent_text" if self.diagnostics_visible else "muted",
+                text="on" if self.diagnostics_visible else "off",
             )
 
     def _restore_sidebar_sash(
@@ -3292,30 +3470,12 @@ class MaironDesktopApp:
         selected: bool = False,
         suffix: str = "",
         command=None,
-    ) -> None:
-        bg = (
-            self.theme[
-                "surface_hover"
-            ]
-            if selected
-            else self.theme[
-                "surface"
-            ]
-        )
-
-        fg = (
-            self.theme[
-                "accent"
-            ]
-            if selected
-            else self.theme[
-                "text_secondary"
-            ]
-        )
+    ) -> tk.Label:
+        bg_role = "surface_hover" if selected else "surface"
+        fg_role = "accent_text" if selected else "secondary"
 
         row = tk.Frame(
             parent,
-            bg=bg,
             height=40,
             cursor=(
                 "hand2"
@@ -3325,11 +3485,12 @@ class MaironDesktopApp:
                 else "arrow"
             ),
         )
+        _skin(row, bg=bg_role)
 
         row.pack(
             fill="x",
-            padx=12,
-            pady=2,
+            padx=6,
+            pady=1,
         )
 
         row.pack_propagate(
@@ -3339,8 +3500,6 @@ class MaironDesktopApp:
         label = tk.Label(
             row,
             text=text,
-            bg=bg,
-            fg=fg,
             font=(
                 self.font_family,
                 10,
@@ -3357,17 +3516,19 @@ class MaironDesktopApp:
                 else "arrow"
             ),
         )
+        _skin(label, bg=bg_role, fg=fg_role)
 
         label.pack(
             side="left",
             fill="x",
             expand=True,
-            padx=12,
+            padx=4,
         )
 
         if callable(
             command
         ):
+            _keyboard_action(label, command)
             row.bind(
                 "<Button-1>",
                 lambda event: command(),
@@ -3379,21 +3540,18 @@ class MaironDesktopApp:
             )
 
         if suffix:
-            tk.Label(
+            _skin(tk.Label(
                 row,
                 text=suffix,
-                bg=bg,
-                fg=self.theme[
-                    "text_muted"
-                ],
                 font=(
                     self.font_family,
                     8,
                 ),
-            ).pack(
+            ), bg=bg_role, fg="muted").pack(
                 side="right",
-                padx=10,
+                padx=4,
             )
+        return label
 
     def _build_main_area(
         self,
@@ -3403,10 +3561,8 @@ class MaironDesktopApp:
     ) -> None:
         main = tk.Frame(
             parent,
-            bg=self.theme[
-                "app_bg"
-            ],
         )
+        _skin(main, bg="app_bg")
         self.main_area = main
 
         if manage_geometry:
@@ -3432,10 +3588,8 @@ class MaironDesktopApp:
 
         header = tk.Frame(
             main,
-            bg=self.theme[
-                "app_bg"
-            ],
         )
+        _skin(header, bg="app_bg")
 
         header.grid(
             row=0,
@@ -3451,37 +3605,23 @@ class MaironDesktopApp:
         self.chat_title_label = tk.Label(
             header,
             text="New Chat",
-            bg=self.theme[
-                "app_bg"
-            ],
-            fg=self.theme[
-                "text_primary"
-            ],
             font=(
                 self.font_family,
                 12,
                 "bold",
             ),
         )
-
-        self.chat_title_label.pack(
-            side="left",
-        )
+        _skin(self.chat_title_label, bg="app_bg", fg="text_primary")
 
         self.status_dot = tk.Label(
             header,
             text="●",
-            bg=self.theme[
-                "app_bg"
-            ],
-            fg=self.theme[
-                "warning"
-            ],
             font=(
                 self.font_family,
                 8,
             ),
         )
+        _skin(self.status_dot, bg="app_bg", fg="warning_text")
 
         self.status_dot.pack(
             side="right",
@@ -3490,17 +3630,12 @@ class MaironDesktopApp:
         self.status_label = tk.Label(
             header,
             text="Starting",
-            bg=self.theme[
-                "app_bg"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 8,
             ),
         )
+        _skin(self.status_label, bg="app_bg", fg="muted")
 
         self.status_label.pack(
             side="right",
@@ -3509,6 +3644,9 @@ class MaironDesktopApp:
                 7,
             ),
         )
+
+        self.chat_title_label.pack(side="left", fill="x", expand=True, anchor="w")
+        self.chat_title_label.configure(anchor="w")
 
         self.chat = ScrollableChat(
             main,
@@ -3546,21 +3684,17 @@ class MaironDesktopApp:
                 "chip"
             ],
         )
+        _skin(self.thinking_panel, fill="surface", outline="border")
 
         self.thinking_label = tk.Label(
             self.thinking_panel.inner,
             text="...",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_secondary"
-            ],
             font=(
                 self.font_family,
                 9,
             ),
         )
+        _skin(self.thinking_label, bg="surface", fg="secondary")
 
         self.thinking_label.pack(
             side="left",
@@ -3574,147 +3708,105 @@ class MaironDesktopApp:
                 "surface"
             ],
             outline=self.theme[
-                "accent"
+                "focus"
             ],
             radius=CORNER_RADIUS[
                 "panel"
             ],
         )
+        _skin(self.approval_panel, fill="surface", outline="focus")
 
-        approval_inner = (
-            self.approval_panel.inner
+        approval_inner = self.approval_panel.inner
+        approval_inner.grid_columnconfigure(0, weight=1)
+        approval_inner.grid_rowconfigure(0, weight=1)
+        viewport = _skin(tk.Frame(approval_inner), bg="surface")
+        viewport.grid(row=0, column=0, sticky="nsew")
+        view = self.approval_view = _skin(tk.Canvas(
+            viewport, width=1, height=1, bd=0, highlightthickness=1, takefocus=True,
+            yscrollincrement=1,
+        ), bg="surface", highlightbackground="surface", highlightcolor="focus")
+        rail = ThemedScrollbar(
+            viewport, command=view.yview_moveto, theme=self.theme, width=10,
         )
+        rail.pack(side="right", fill="y")
+        view.configure(yscrollcommand=rail.set)
+        view.pack(side="left", fill="both", expand=True)
+        sheet = _skin(tk.Frame(view), bg="surface")
+        sheet.grid_columnconfigure(0, weight=1)
+        item = view.create_window(0, 0, window=sheet, anchor="nw", width=1)
+        self.approval_title = _skin(tk.Label(
+            sheet, text="Approval required", font=(self.font_family, 9, "bold"),
+            anchor="w", justify="left",
+        ), bg="surface", fg="text_primary")
+        self.approval_title.grid(row=0, column=0, sticky="ew", pady=(0, 3))
+        self.approval_detail = _skin(tk.Label(
+            sheet, text="", font=(self.font_family, 8), justify="left", anchor="w",
+        ), bg="surface", fg="secondary")
+        self.approval_detail.grid(row=1, column=0, sticky="ew")
 
-        approval_inner.grid_columnconfigure(
-            0,
-            weight=1,
-        )
+        def fit(event):
+            width = max(1, event.width - 2)
+            view.itemconfigure(item, width=width)
+            self.approval_title.configure(wraplength=max(1, width - 6))
+            self.approval_detail.configure(wraplength=max(1, width - 6))
 
-        self.approval_title = tk.Label(
-            approval_inner,
-            text="Approval required",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_primary"
-            ],
-            font=(
-                self.font_family,
-                9,
-                "bold",
-            ),
-            anchor="w",
-        )
+        def wheel(event):
+            view.yview_scroll(-32 if event.delta > 0 else 32, "units")
+            return "break"
 
-        self.approval_title.grid(
-            row=0,
-            column=0,
-            columnspan=2,
-            sticky="ew",
-            pady=(
-                0,
-                3,
-            ),
-        )
+        view.bind("<Configure>", fit)
+        sheet.bind("<Configure>", lambda event: view.configure(scrollregion=view.bbox(item)))
+        for part in (sheet, view, self.approval_title, self.approval_detail):
+            part.bind("<MouseWheel>", wheel)
+        for key, direction in (("<Up>", -1), ("<Down>", 1)):
+            view.bind(key, lambda event, d=direction: view.yview_scroll(18 * d, "units"))
+        for key, direction in (("<Prior>", -1), ("<Next>", 1)):
+            view.bind(key, lambda event, d=direction: view.yview_scroll(d, "pages"))
 
-        self.approval_detail = tk.Label(
-            approval_inner,
-            text="",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_secondary"
-            ],
-            font=(
-                self.font_family,
-                8,
-            ),
-            justify="left",
-            anchor="w",
-            wraplength=640,
-        )
+        approval_buttons = _skin(tk.Frame(approval_inner), bg="surface")
 
-        self.approval_detail.grid(
-            row=1,
-            column=0,
-            sticky="ew",
-        )
+        def arrange_decisions(event):
+            if event.width < 420:
+                approval_buttons.grid(row=1, column=0, padx=0, pady=(6, 0))
+            else:
+                approval_buttons.grid(row=0, column=1, padx=(12, 0), pady=0)
 
-        approval_buttons = tk.Frame(
-            approval_inner,
-            bg=self.theme[
-                "surface"
-            ],
-        )
+        approval_buttons.grid(row=0, column=1, padx=(12, 0))
+        approval_inner.bind("<Configure>", arrange_decisions)
 
-        approval_buttons.grid(
-            row=1,
-            column=1,
-            rowspan=2,
-            padx=(
-                12,
-                0,
-            ),
-        )
-
-        self.decline_button = tk.Button(
+        self.decline_button = _DecisionButton(
             approval_buttons,
             text="Decline",
             command=lambda: self._resolve_approval(
                 False
             ),
-            bg=self.theme[
-                "surface_hover"
-            ],
-            fg=self.theme[
-                "text_primary"
-            ],
-            activebackground=self.theme[
-                "border"
-            ],
-            activeforeground=self.theme[
-                "text_primary"
-            ],
             relief="flat",
-            bd=0,
-            padx=14,
-            pady=6,
+            bd=1,
+            padx=8,
+            pady=5,
             cursor="hand2",
             font=(
                 self.font_family,
                 8,
             ),
         )
+        _skin(self.decline_button, bg="surface_hover", fg="text_primary")
 
         self.decline_button.pack(
             side="left",
             padx=4,
         )
 
-        self.approve_button = tk.Button(
+        self.approve_button = _DecisionButton(
             approval_buttons,
             text="Approve",
             command=lambda: self._resolve_approval(
                 True
             ),
-            bg=self.theme[
-                "accent"
-            ],
-            fg=self.theme[
-                "text_primary"
-            ],
-            activebackground=self.theme[
-                "surface_hover"
-            ],
-            activeforeground=self.theme[
-                "text_primary"
-            ],
             relief="flat",
-            bd=0,
-            padx=14,
-            pady=6,
+            bd=1,
+            padx=8,
+            pady=5,
             cursor="hand2",
             font=(
                 self.font_family,
@@ -3722,6 +3814,7 @@ class MaironDesktopApp:
                 "bold",
             ),
         )
+        _skin(self.approve_button, bg="accent", fg="on_accent")
 
         self.approve_button.pack(
             side="left",
@@ -3730,10 +3823,8 @@ class MaironDesktopApp:
 
         composer_shell = tk.Frame(
             main,
-            bg=self.theme[
-                "app_bg"
-            ],
         )
+        _skin(composer_shell, bg="app_bg")
 
         composer_shell.grid(
             row=4,
@@ -3764,6 +3855,7 @@ class MaironDesktopApp:
                 "composer"
             ],
         )
+        _skin(self.composer, fill="surface", outline="border")
 
         self.composer.grid(
             row=0,
@@ -3791,13 +3883,13 @@ class MaironDesktopApp:
                 "surface"
             ],
             fg=self.theme[
-                "text_muted"
+                "muted"
             ],
             hover_bg=self.theme[
                 "surface_hover"
             ],
             border=self.theme[
-                "border"
+                "edge"
             ],
             font_family=(
                 self.font_family
@@ -3805,6 +3897,7 @@ class MaironDesktopApp:
             font_size=13,
             enabled=False,
         )
+        _skin(self.attach_button, bg="surface", fg="muted", hover_bg="surface_hover", border="edge")
 
         self.attach_button.grid(
             row=0,
@@ -3827,13 +3920,13 @@ class MaironDesktopApp:
                 "surface"
             ],
             fg=self.theme[
-                "text_secondary"
+                "secondary"
             ],
             hover_bg=self.theme[
                 "surface_hover"
             ],
             border=self.theme[
-                "border"
+                "edge"
             ],
             font_family=(
                 self.font_family
@@ -3841,6 +3934,7 @@ class MaironDesktopApp:
             font_size=11,
             enabled=False,
         )
+        _skin(self.voice_button, bg="surface", fg="secondary", hover_bg="surface_hover", border="edge")
 
         self.voice_button.grid(
             row=0,
@@ -3855,18 +3949,6 @@ class MaironDesktopApp:
         self.input = tk.Text(
             composer,
             height=2,
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_primary"
-            ],
-            insertbackground=self.theme[
-                "accent"
-            ],
-            selectbackground=self.theme[
-                "surface_hover"
-            ],
             relief="flat",
             bd=0,
             wrap="word",
@@ -3876,6 +3958,7 @@ class MaironDesktopApp:
                 11,
             ),
         )
+        _skin(self.input, bg="surface", fg="text_primary")
 
         self.input.grid(
             row=0,
@@ -3898,24 +3981,20 @@ class MaironDesktopApp:
         )
 
         self.composer_hint = tk.Label(
-            composer,
+            composer_shell,
             text=(
                 "Enter to send • Shift+Enter for a new line "
                 "• click mic to talk"
             ),
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 7,
             ),
         )
+        _skin(self.composer_hint, bg="surface", fg="muted")
 
         self.composer_hint.grid(
+            in_=composer,
             row=1,
             column=2,
             sticky="w",
@@ -3936,13 +4015,13 @@ class MaironDesktopApp:
                 "accent"
             ],
             fg=self.theme[
-                "text_primary"
+                "on_accent"
             ],
             hover_bg=self.theme[
                 "surface_hover"
             ],
             border=self.theme[
-                "accent"
+                "edge"
             ],
             font_family=(
                 self.font_family
@@ -3950,6 +4029,7 @@ class MaironDesktopApp:
             font_size=16,
             enabled=True,
         )
+        _skin(self.send_button, bg="accent", fg="on_accent", hover_bg="surface_hover", border="edge")
 
         self.send_button.grid(
             row=0,
@@ -3963,13 +4043,11 @@ class MaironDesktopApp:
 
         footer = tk.Frame(
             composer_shell,
-            bg=self.theme[
-                "app_bg"
-            ],
         )
+        _skin(footer, bg="app_bg")
 
         footer.grid(
-            row=1,
+            row=2,
             column=0,
             sticky="ew",
             pady=(
@@ -3981,21 +4059,44 @@ class MaironDesktopApp:
         self.timing_label = tk.Label(
             footer,
             text="",
-            bg=self.theme[
-                "app_bg"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             font=(
                 self.font_family,
                 7,
             ),
         )
+        _skin(self.timing_label, bg="app_bg", fg="muted")
 
         self.timing_label.pack(
             side="right",
         )
+
+        def wrap_main(event):
+            # The diagnostics column shares the available width. Keep the
+            # existing panel sizes and let the central text use the margins.
+            width = main.grid_bbox(0, 1)[2]
+            compact = width < 455
+            margin = 3 if compact else 30
+            composer_shell.grid_configure(padx=margin)
+            self.chat.grid_configure(padx=margin)
+            header.grid_configure(padx=margin if compact else 32)
+            self._approval_margin = margin
+            if self.approval_panel.winfo_manager() == "grid":
+                self.approval_panel.grid_configure(padx=margin)
+            # Wrap the hint under its input at small widths, clear of every
+            # button. It keeps its text, identity and the same colour binding.
+            below = width < 585
+            hint = self.composer_hint
+            hint.grid_configure(in_=composer_shell if below else composer,
+                                column=0 if below else 2, row=1)
+            hint._paint_binding.roles["bg"] = "app_bg" if below else "surface"
+            hint._paint_binding.paint(self.theme)
+            hint.configure(wraplength=max(90, width - 2 * margin - (10 if below else 195)))
+            self.attach_button.grid_configure(padx=(0, 3 if compact else 7))
+            self.voice_button.grid_configure(padx=(0, 3 if compact else 9))
+            self.send_button.grid_configure(padx=(4 if compact else 10, 2))
+
+        self._approval_margin = 30
+        self.chat.bind("<Configure>", wrap_main, add="+")
 
     def _build_diagnostics_panel(
         self,
@@ -4003,15 +4104,10 @@ class MaironDesktopApp:
     ) -> None:
         panel = tk.Frame(
             parent,
-            bg=self.theme[
-                "surface"
-            ],
             width=DIAGNOSTICS_PANEL_WIDTH,
             highlightthickness=1,
-            highlightbackground=self.theme[
-                "border"
-            ],
         )
+        _skin(panel, bg="surface", highlightbackground="edge")
         panel.grid(
             row=1,
             column=1,
@@ -4032,57 +4128,38 @@ class MaironDesktopApp:
 
         self.diagnostics_panel = panel
 
+        # Reserve a readable scrolling viewport when Windows scales the fonts.
+        # Shrink only spacing. The complete notice and both controls stay mapped.
+        compact = panel.winfo_fpixels("1i") > 110
         header = tk.Frame(
             panel,
-            bg=self.theme[
-                "surface"
-            ],
         )
+        _skin(header, bg="surface")
         header.pack(
             fill="x",
             padx=14,
-            pady=(
-                12,
-                8,
-            ),
+            pady=(2, 1) if compact else (12, 8),
         )
 
-        tk.Label(
+        _skin(tk.Label(
             header,
             text="Developer diagnostics",
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_primary"
-            ],
+            wraplength=190,
             font=(
                 self.font_family,
                 9,
                 "bold",
             ),
-        ).pack(
+        ), bg="surface", fg="text_primary").pack(
             side="left"
         )
 
-        tk.Button(
+        _skin(tk.Button(
             header,
-            text="×",
+            text="×", pady=0 if compact else "1m", padx=2 if compact else "3m",
             command=lambda: self._set_diagnostics_visible(
                 False
             ),
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
-            activebackground=self.theme[
-                "surface_hover"
-            ],
-            activeforeground=self.theme[
-                "text_primary"
-            ],
             relief="flat",
             bd=0,
             cursor="hand2",
@@ -4090,22 +4167,16 @@ class MaironDesktopApp:
                 self.font_family,
                 11,
             ),
-        ).pack(
+        ), bg="surface", fg="muted").pack(
             side="right"
         )
 
-        tk.Label(
+        _skin(tk.Label(
             panel,
             text=(
                 "Operational metadata only — no prompts, private payloads "
                 "or hidden model reasoning."
             ),
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_muted"
-            ],
             justify="left",
             anchor="w",
             wraplength=(
@@ -4116,35 +4187,22 @@ class MaironDesktopApp:
                 self.font_family,
                 7,
             ),
-        ).pack(
+        ), bg="surface", fg="muted").pack(
             fill="x",
             padx=14,
-            pady=(
-                0,
-                10,
-            ),
+            pady=(0, 2 if compact else 10),
         )
 
-        tk.Button(
-            panel, text="Refresh", command=self._render_diagnostics_panel,
-            font=(self.font_family, 9), bg=self.theme["surface_hover"],
-            fg=self.theme["text_primary"], relief="flat", cursor="hand2",
-        ).pack(fill="x", padx=14, pady=(0, 8))
+        _skin(tk.Button(
+            panel, text="Refresh", pady=1 if compact else "1m", command=self._render_diagnostics_panel,
+            font=(self.font_family, 9), relief="flat", cursor="hand2",
+        ), bg="surface_hover", fg="text_primary").pack(fill="x", padx=14, pady=(0, 2 if compact else 8))
         panel.bind("<Unmap>", lambda event: self._panel_mapped(False))
         panel.bind("<Map>", lambda event: self._panel_mapped(True))
         event_text = tk.Text(
             panel,
             height=9, width=1,
-            padx=8, pady=6, exportselection=False, undo=False,
-            bg=self.theme[
-                "surface_hover"
-            ],
-            fg=self.theme[
-                "text_secondary"
-            ],
-            selectbackground=self.theme[
-                "border"
-            ],
+            padx=8, pady=2 if compact else 6, exportselection=False, undo=False,
             relief="flat",
             bd=0,
             wrap="word",
@@ -4155,17 +4213,15 @@ class MaironDesktopApp:
                 9,
             ),
         )
+        _skin(event_text, bg="surface_hover", fg="secondary")
         scroll = ThemedScrollbar(panel, command=event_text.yview_moveto, theme=self.theme, width=9)
-        scroll.pack(side="right", fill="y", pady=(0, 14))
+        scroll.pack(side="right", fill="y", pady=(0, 3 if compact else 14))
         event_text.configure(yscrollcommand=scroll.set)
         event_text.pack(
             fill="both",
             expand=True,
             padx=14,
-            pady=(
-                0,
-                14,
-            ),
+            pady=(0, 3 if compact else 14),
         )
         self.diagnostics_event_text = event_text
 
@@ -4687,17 +4743,11 @@ class MaironDesktopApp:
         ):
             return
 
+        # Keep the placeholder flag through the synchronous write trace.
+        # Focus changes must not replace an already queued real search.
+        self.history_search_var.set("")
         self._history_search_placeholder_active = False
-
-        self.history_search_var.set(
-            ""
-        )
-
-        self.history_search_entry.config(
-            fg=self.theme[
-                "text_primary"
-            ]
-        )
+        _foreground(self.history_search_entry, self.theme, "text_primary")
 
     def _on_history_search_focus_out(
         self,
@@ -4712,11 +4762,7 @@ class MaironDesktopApp:
             self._history_search_placeholder
         )
 
-        self.history_search_entry.config(
-            fg=self.theme[
-                "text_muted"
-            ]
-        )
+        _foreground(self.history_search_entry, self.theme, "muted")
 
     def _on_history_search_changed(
         self,
@@ -4818,15 +4864,9 @@ class MaironDesktopApp:
                 else "No saved chats yet"
             )
 
-            tk.Label(
+            _skin(tk.Label(
                 self.recent_chats_frame,
                 text=empty_text,
-                bg=self.theme[
-                    "surface"
-                ],
-                fg=self.theme[
-                    "text_muted"
-                ],
                 font=(
                     self.font_family,
                     8,
@@ -4834,7 +4874,7 @@ class MaironDesktopApp:
                 anchor="w",
                 wraplength=170,
                 justify="left",
-            ).pack(
+            ), bg="surface", fg="muted").pack(
                 fill="x",
                 padx=20,
                 pady=8,
@@ -4860,22 +4900,16 @@ class MaironDesktopApp:
             if not group_sessions:
                 continue
 
-            tk.Label(
+            _skin(tk.Label(
                 self.recent_chats_frame,
                 text=group_name,
-                bg=self.theme[
-                    "surface"
-                ],
-                fg=self.theme[
-                    "text_muted"
-                ],
                 font=(
                     self.font_family,
                     7,
                     "bold",
                 ),
                 anchor="w",
-            ).pack(
+            ), bg="surface", fg="muted").pack(
                 fill="x",
                 padx=20,
                 pady=(
@@ -4906,32 +4940,15 @@ class MaironDesktopApp:
                     == self.current_session_id
                 )
 
-                bg = (
-                    self.theme[
-                        "surface_hover"
-                    ]
-                    if selected
-                    else self.theme[
-                        "surface"
-                    ]
-                )
-
-                fg = (
-                    self.theme[
-                        "accent"
-                    ]
-                    if selected
-                    else self.theme[
-                        "text_secondary"
-                    ]
-                )
+                bg_role = "surface_hover" if selected else "surface"
+                fg_role = "accent_text" if selected else "secondary"
 
                 row = tk.Frame(
                     self.recent_chats_frame,
-                    bg=bg,
                     height=34,
                     cursor="hand2",
                 )
+                _skin(row, bg=bg_role)
 
                 row.pack(
                     fill="x",
@@ -4958,10 +4975,6 @@ class MaironDesktopApp:
                 menu_button = tk.Label(
                     row,
                     text="⋯",
-                    bg=bg,
-                    fg=self.theme[
-                        "text_muted"
-                    ],
                     font=(
                         self.font_family,
                         12,
@@ -4969,6 +4982,7 @@ class MaironDesktopApp:
                     ),
                     cursor="hand2",
                 )
+                _skin(menu_button, bg=bg_role, fg="muted")
 
                 menu_button.pack(
                     side="right",
@@ -4978,8 +4992,6 @@ class MaironDesktopApp:
                 label = tk.Label(
                     row,
                     text=display_title,
-                    bg=bg,
-                    fg=fg,
                     anchor="w",
                     font=(
                         self.font_family,
@@ -4990,15 +5002,13 @@ class MaironDesktopApp:
                     ),
                     cursor="hand2",
                 )
+                _skin(label, bg=bg_role, fg=fg_role)
 
                 label.pack(
                     side="left",
                     fill="both",
                     expand=True,
-                    padx=(
-                        12,
-                        4,
-                    ),
+                    padx=(4, 2),
                 )
 
                 row.bind(
@@ -5071,19 +5081,8 @@ class MaironDesktopApp:
         menu = tk.Menu(
             self.root,
             tearoff=0,
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_primary"
-            ],
-            activebackground=self.theme[
-                "surface_hover"
-            ],
-            activeforeground=self.theme[
-                "accent"
-            ],
         )
+        _skin(menu)
 
         menu.add_command(
             label="Rename",
@@ -5294,9 +5293,7 @@ class MaironDesktopApp:
 
         self._set_status(
             "Ready",
-            self.theme[
-                "success"
-            ],
+            "success_text",
         )
 
         self._refresh_recent_chats()
@@ -5377,9 +5374,7 @@ class MaironDesktopApp:
 
         self._set_status(
             "Ready",
-            self.theme[
-                "success"
-            ],
+            "success_text",
         )
 
         self._refresh_recent_chats()
@@ -5516,9 +5511,7 @@ class MaironDesktopApp:
 
             self._set_status(
                 "Voice error",
-                self.theme[
-                    "danger"
-                ],
+                "danger_text",
             )
 
             return
@@ -5534,20 +5527,7 @@ class MaironDesktopApp:
             True
         )
 
-        self.voice_button.set_palette(
-            bg=self.theme[
-                "accent"
-            ],
-            fg=self.theme[
-                "text_primary"
-            ],
-            hover_bg=self.theme[
-                "surface_hover"
-            ],
-            border=self.theme[
-                "accent"
-            ],
-        )
+        self._voice_palette(listening=True)
 
         self.composer_hint.config(
             text="Listening • click mic again to stop"
@@ -5555,9 +5535,7 @@ class MaironDesktopApp:
 
         self._set_status(
             "Listening",
-            self.theme[
-                "accent"
-            ],
+            "accent_text",
         )
 
     def _stop_voice_recording(
@@ -5588,9 +5566,7 @@ class MaironDesktopApp:
 
             self._set_status(
                 "Voice error",
-                self.theme[
-                    "danger"
-                ],
+                "danger_text",
             )
 
             return
@@ -5609,9 +5585,7 @@ class MaironDesktopApp:
 
         self._set_status(
             "Transcribing",
-            self.theme[
-                "accent"
-            ],
+            "accent_text",
         )
 
         threading.Thread(
@@ -5622,23 +5596,16 @@ class MaironDesktopApp:
             daemon=True,
         ).start()
 
+    def _voice_palette(self, *, listening):
+        binding = self.voice_button._paint_binding
+        binding.roles.update(bg="accent" if listening else "surface",
+                             fg="on_accent" if listening else "secondary")
+        binding.paint(self.theme)
+
     def _restore_voice_button(
         self,
     ) -> None:
-        self.voice_button.set_palette(
-            bg=self.theme[
-                "surface"
-            ],
-            fg=self.theme[
-                "text_secondary"
-            ],
-            hover_bg=self.theme[
-                "surface_hover"
-            ],
-            border=self.theme[
-                "border"
-            ],
-        )
+        self._voice_palette(listening=False)
 
     def _voice_transcribe_worker(
         self,
@@ -5690,9 +5657,7 @@ class MaironDesktopApp:
 
         self._set_status(
             "Speaking",
-            self.theme[
-                "accent"
-            ],
+            "accent_text",
         )
 
         threading.Thread(
@@ -5936,6 +5901,7 @@ class MaironDesktopApp:
     @_presentation
     def _delivery_failed(self, visit):
         self._record_diagnostic_event(diag.Event("delivery_failed", diag.now()), visit)
+
     def _handle_event(
         self,
         event,
@@ -5957,25 +5923,10 @@ class MaironDesktopApp:
         if kind == "agent_status":
             self._observe_agent(payload, event[2] if len(event) > 2 else None)
 
-            if payload:
-                self.agent_label.config(
-                    text=(
-                        "●  Agent startup: reached"
-                    ),
-                    fg=self.theme[
-                        "success"
-                    ],
-                )
-
-            else:
-                self.agent_label.config(
-                    text=(
-                        "●  Agent startup: unavailable"
-                    ),
-                    fg=self.theme[
-                        "danger"
-                    ],
-                )
+            _foreground(
+                self.agent_label, self.theme, "success_text" if payload else "danger_text",
+                text="●  Agent startup: reached" if payload else "●  Agent startup: unavailable",
+            )
 
         elif kind == "application_ready":
             self._revoke_diagnostics()
@@ -6018,9 +5969,7 @@ class MaironDesktopApp:
 
             self._set_status(
                 "Ready",
-                self.theme[
-                    "success"
-                ],
+                "success_text",
             )
 
             self.voice_button.set_enabled(
@@ -6052,9 +6001,7 @@ class MaironDesktopApp:
 
             self._set_status(
                 "Startup failed",
-                self.theme[
-                    "danger"
-                ],
+                "danger_text",
             )
 
             self._append_system_message(
@@ -6109,9 +6056,7 @@ class MaironDesktopApp:
 
                 self._set_status(
                     "Ready",
-                    self.theme[
-                        "success"
-                    ],
+                    "success_text",
                 )
 
                 self._append_system_message(
@@ -6130,9 +6075,7 @@ class MaironDesktopApp:
 
             self._set_status(
                 "Thinking",
-                self.theme[
-                    "accent"
-                ],
+                "accent_text",
             )
 
             self._show_thinking()
@@ -6170,9 +6113,7 @@ class MaironDesktopApp:
 
             self._set_status(
                 "Voice error",
-                self.theme[
-                    "danger"
-                ],
+                "danger_text",
             )
 
             self._append_system_message(
@@ -6192,9 +6133,7 @@ class MaironDesktopApp:
             if status_text:
                 self._set_status(
                     status_text,
-                    self.theme[
-                        "accent"
-                    ],
+                    "accent_text",
                 )
 
         elif kind == "speech_done":
@@ -6226,17 +6165,13 @@ class MaironDesktopApp:
 
                 self._set_status(
                     "Voice error",
-                    self.theme[
-                        "danger"
-                    ],
+                    "danger_text",
                 )
 
             else:
                 self._set_status(
                     "Ready",
-                    self.theme[
-                        "success"
-                    ],
+                    "success_text",
                 )
 
             self.input.focus_set()
@@ -6290,9 +6225,7 @@ class MaironDesktopApp:
 
             self._set_status(
                 "Waiting for approval",
-                self.theme[
-                    "warning"
-                ],
+                "warning_text",
             )
 
             self._update_turn_diagnostics(result, ticket, notices, delivery_visit)
@@ -6353,17 +6286,13 @@ class MaironDesktopApp:
         if result.status == "error":
             self._set_status(
                 "Error",
-                self.theme[
-                    "danger"
-                ],
+                "danger_text",
             )
 
         else:
             self._set_status(
                 "Ready",
-                self.theme[
-                    "success"
-                ],
+                "success_text",
             )
 
         self.send_button.set_enabled(
@@ -6400,12 +6329,12 @@ class MaironDesktopApp:
         self.approval_detail.config(
             text=detail
         )
-
+        self.approval_view.yview_moveto(0)
         self.approval_panel.grid(
             row=3,
             column=0,
             sticky="ew",
-            padx=30,
+            padx=self._approval_margin,
             pady=(
                 4,
                 4,
@@ -6480,171 +6409,93 @@ class MaironDesktopApp:
         if self.busy:
             self._set_status(
                 "Thinking",
-                self.theme[
-                    "accent"
-                ],
+                "accent_text",
             )
 
     def _set_status(
         self,
         text: str,
-        color: str,
+        role: str,
     ) -> None:
         self.status_label.config(
             text=text
         )
 
-        self.status_dot.config(
-            fg=color
-        )
+        _foreground(self.status_dot, self.theme, role)
 
-    def _windows_top_level_hwnd(
-        self,
-    ):
-        """
-        Return the native top-level HWND backing Tk's client widget.
-        """
-
+    def _windows_top_level_hwnd(self, window=None):
         if os.name != "nt":
             return None
-
         try:
-            self.root.update_idletasks()
-
-            child_hwnd = int(
-                self.root.winfo_id()
-            )
-
-            parent_hwnd = int(
-                ctypes.windll.user32.GetParent(
-                    child_hwnd
-                )
-                or 0
-            )
-
-            return (
-                parent_hwnd
-                or child_hwnd
-            )
-
-        except Exception:
+            child = int((window or self.root).winfo_id())
+            return int(ctypes.windll.user32.GetParent(child) or child)
+        except (tk.TclError, OSError, AttributeError, ValueError):
             return None
 
-    def _apply_windows_titlebar_theme(
-        self,
-    ) -> None:
-        """
-        Theme the real Windows title bar without replacing it.
-
-        Keeping the native non-client area gives Mairon normal Windows drag,
-        snapping, minimize/restore transitions, taskbar animation, Alt+Tab,
-        and shell behaviour. DWM only changes its colours/corner preference.
-        """
-
-        if (
-            not self.native_windows_chrome
-            or os.name != "nt"
-        ):
+    def _apply_windows_titlebar_theme(self):
+        """Request the current colours. Keep failed or unsupported reads explicit."""
+        if not getattr(self, "native_windows_chrome", False) or os.name != "nt":
             return
+        palette = self.theme_paints.complete
 
-        hwnd = (
-            self._windows_top_level_hwnd()
-        )
+        def colorref(key, default):
+            colour = palette.get(key)
+            if not colour:
+                return default
+            red, green, blue = bytes.fromhex(colour[1:])
+            return red + (green << 8) + (blue << 16)
 
-        if not hwnd:
+        black = "#000000"
+        white = "#FFFFFF"
+        dark = contrast(white, palette["app_bg"]) > contrast(black, palette["app_bg"])
+        attrs = {
+            DWMWA_USE_IMMERSIVE_DARK_MODE: int(dark),
+            DWMWA_WINDOW_CORNER_PREFERENCE: DWMWCP_ROUND,
+            DWMWA_CAPTION_COLOR: colorref("app_bg", MAIRON_DWM_CAPTION_COLOR),
+            DWMWA_TEXT_COLOR: colorref("caption_text", MAIRON_DWM_TEXT_COLOR),
+            DWMWA_BORDER_COLOR: colorref("border", MAIRON_DWM_BORDER_COLOR),
+        }
+        self.native_theme_results = {}
+        controller = getattr(self, "theme_controller", None)
+        for name, window in (("root", self.root), ("editor", getattr(controller, "window", None))):
+            if window is None:
+                continue
+            hwnd = self._windows_top_level_hwnd(window)
+            readings = self.native_theme_results[name] = {}
+            for attribute, requested in attrs.items():
+                sent = received = observed = None
+                if hwnd:
+                    value = ctypes.c_uint(requested)
+                    try:
+                        sent = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                            hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value)
+                        )
+                        value = ctypes.c_uint()
+                        received = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                            hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value)
+                        )
+                        if received == 0:
+                            observed = value.value
+                    except (AttributeError, OSError, ctypes.ArgumentError):
+                        # Missing APIs or Windows refusing one optional decoration.
+                        pass
+                readings[attribute] = (requested, sent, received, observed)
+
+    def _schedule_chrome(self, delay, paint):
+        if not getattr(self, "native_windows_chrome", False) or self.theme_paints.closed:
             return
+        if self._chrome_after is not None:
+            self.root.after_cancel(self._chrome_after)
 
-        try:
-            dwmapi = (
-                ctypes.windll.dwmapi
-            )
+        def apply_latest():
+            self._chrome_after = None
+            paint()
 
-            dark_mode = (
-                ctypes.c_int(
-                    1
-                )
-            )
+        self._chrome_after = self.root.after(delay, apply_latest)
 
-            corner_preference = (
-                ctypes.c_int(
-                    DWMWCP_ROUND
-                )
-            )
-
-            caption_color = (
-                ctypes.c_uint(
-                    MAIRON_DWM_CAPTION_COLOR
-                )
-            )
-
-            text_color = (
-                ctypes.c_uint(
-                    MAIRON_DWM_TEXT_COLOR
-                )
-            )
-
-            border_color = (
-                ctypes.c_uint(
-                    MAIRON_DWM_BORDER_COLOR
-                )
-            )
-
-            attributes = (
-                (
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    dark_mode,
-                ),
-                (
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    corner_preference,
-                ),
-                (
-                    DWMWA_CAPTION_COLOR,
-                    caption_color,
-                ),
-                (
-                    DWMWA_TEXT_COLOR,
-                    text_color,
-                ),
-                (
-                    DWMWA_BORDER_COLOR,
-                    border_color,
-                ),
-            )
-
-            for attribute, value in attributes:
-                try:
-                    dwmapi.DwmSetWindowAttribute(
-                        hwnd,
-                        attribute,
-                        ctypes.byref(
-                            value
-                        ),
-                        ctypes.sizeof(
-                            value
-                        ),
-                    )
-
-                except Exception:
-                    # Some attributes require newer Windows builds.
-                    continue
-
-        except Exception:
-            # Native theming is visual polish only; Mairon must still start.
-            return
-
-    def _on_window_map(
-        self,
-        event,
-    ) -> None:
-        if not self.native_windows_chrome:
-            return
-
-        # Reapply after restore because DWM/Tk may refresh the native frame.
-        self.root.after(
-            20,
-            self._apply_windows_titlebar_theme,
-        )
+    def _on_window_map(self, event):
+        if event.widget is self.root or event.widget is self.theme_controller.window:
+            self._schedule_chrome(20, self._apply_windows_titlebar_theme)
 
     # --------------------------------------------------
     # Shutdown
@@ -6656,6 +6507,17 @@ class MaironDesktopApp:
         self._closing_diagnostics = True
         self._revoke_diagnostics()
         self._hide_thinking()
+        self.theme_paints.close()
+        if self._chrome_after is not None:
+            self.root.after_cancel(self._chrome_after)
+            self._chrome_after = None
+        self.theme_controller.close()
+
+        # The synchronous width save below supersedes the delayed write.
+        # Retire its Tcl command before destroying this particular root.
+        if self._sidebar_width_save_after_id is not None:
+            self.root.after_cancel(self._sidebar_width_save_after_id)
+            self._sidebar_width_save_after_id = None
 
         if self._research_delivery_after_id is not None:
             try:
