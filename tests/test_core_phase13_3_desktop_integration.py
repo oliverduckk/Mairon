@@ -574,7 +574,10 @@ def theme_routes(app):
     native.settle(app)
     editor = ctl.editor
     assert editor and not editor.dirty
-    app.themes_button.event_generate("<Button-1>", x=3, y=3)
+    assert shell.editor.winfo_viewable()
+    shell.editor.event_generate("<Enter>")
+    shell.editor.event_generate("<ButtonPress-1>", x=3, y=3)
+    shell.editor.event_generate("<ButtonRelease-1>", x=3, y=3)
     native.settle(app)
     assert ctl.editor is editor
     base = ctl.state

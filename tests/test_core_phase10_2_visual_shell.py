@@ -194,10 +194,10 @@ def run():
         in source
     )
 
-    assert (
-        "Themes"
-        in source
-    )
+    centre = (SRC_DIR / "control_centre.py").read_text(encoding="utf-8")
+    assert '"themes": "Themes"' in centre
+    assert '"Open theme editor", open_editor' in centre
+    assert "open_editor=self._open_themes" in source
 
     print(
         "Mairon Phase 10.2 visual shell/thinking-state tests: PASS"

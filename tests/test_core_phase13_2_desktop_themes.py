@@ -244,7 +244,13 @@ def exercise_editor(app, profile):
     initial = files(profile)
     commands = (app.approve_button["command"], app.decline_button["command"])
     with protected():
-        app.themes_button.event_generate("<Button-1>", x=3, y=3)
+        assert app.centre.select("themes")
+        spin(root)
+        launch = app.centre.editor
+        assert launch.winfo_viewable()
+        launch.event_generate("<Enter>")
+        launch.event_generate("<ButtonPress-1>", x=3, y=3)
+        launch.event_generate("<ButtonRelease-1>", x=3, y=3)
         settle(app)
         e = ctl.editor
         assert e is not None
@@ -259,11 +265,14 @@ def exercise_editor(app, profile):
         spin(root)
         e.themes.event_generate("<MouseWheel>", delta=-120)
         spin(root)
-        app.themes_button.focus_force()
+        launch.focus_force()
         spin(root)
-        app.themes_button.event_generate("<Return>")
+        assert root.focus_get() is launch
+        launch.event_generate("<Return>")
         settle(app)
         assert e is ctl.editor and root.grab_current() is None
+        assert app.centre.select("chat")
+        settle(app)
         e = edit_custom(app)
         previous = app.theme.copy()
         e.hex_var.set("#ABC")
@@ -356,7 +365,7 @@ def sweep(app, scales=False):
                     app.approve_button.focus_force()
                     delay(root, 160)
                     readings = {}
-                    for key in ("approve_button", "decline_button", "themes_button",
+                    for key in ("approve_button", "decline_button",
                                 "approval_title", "approval_detail", "input", "history_search_entry",
                                 "diagnostics_event_text", "diagnostics_toggle_row", "voice_button",
                                 "send_button", "composer", "approval_panel", "chat_title_label"):
@@ -375,7 +384,7 @@ def sweep(app, scales=False):
                     assert app.pending_approval and not app.busy
                     assert bool(app.diagnostics_panel.winfo_ismapped()) == flag
                     assert app._current_sidebar_sash_width() == width
-                    for key in ("approve_button", "decline_button", "themes_button", "input"):
+                    for key in ("approve_button", "decline_button", "input"):
                         dims, fields = readings[key]
                         assert dims[-1] and min(dims[2:4]) > 0
                         visible(fields["fg"], fields["bg"])
@@ -706,8 +715,30 @@ def surface_variants(app, tag):
     buttons = (app.approve_button, app.decline_button)
     initial = [(str(w["state"]), str(w["command"])) for w in buttons]
     assert all(w.winfo_ismapped() for w in buttons)
-    saved_focus = [focus(w) for w in (app.themes_button, app.diagnostics_toggle_label,
-                                      app.history_search_entry, app.input, view, *buttons)]
+    # These actions now live on different pages. Sample each while mapped,
+    # then return to the same Chat state for all composer and approval checks.
+    saved_focus, controls = [], {}
+    inspected = app._chat_inspector
+    assert app.centre.destination == "chat" and app.diagnostics_visible == inspected
+    for page, widget in (("themes", app.centre.editor),
+                         ("diagnostics", app.chat_inspector_button)):
+        assert app.centre.select(page)
+        settle(app)
+        dims = bounds(widget)
+        assert dims[-1] and min(dims[2:4]) > 0
+        saved_focus.append(focus(widget))
+        fields = {key: attr(widget, key) for key in
+                  ("fg", "bg", "activeforeground", "activebackground", "highlightcolor")}
+        visible(fields["fg"], fields["bg"])
+        visible(fields["activeforeground"], fields["activebackground"])
+        controls[page] = [dims, fields]
+    assert app.centre.select("chat")
+    settle(app)
+    assert app.diagnostics_visible == app._chat_inspector == inspected
+    assert bool(app.diagnostics_panel.winfo_ismapped()) == inspected
+    assert app.pending_approval and all(w.winfo_ismapped() for w in buttons)
+    report("W01-W06.routes", tag=tag, readings=controls, inspector=inspected)
+    saved_focus.extend(focus(w) for w in (app.history_search_entry, app.input, view, *buttons))
     assert not getattr(app, "_history_search_after_id", None)
     texts = [app.input]
     bubbles = [w for w in widget_tree(app.chat) if isinstance(w, ui.RoundedMessageBubble)]

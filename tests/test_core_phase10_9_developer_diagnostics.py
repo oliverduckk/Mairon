@@ -113,7 +113,10 @@ def run() -> None:
 
     assert "self.diagnostics_visible = False" in desktop_source
     assert "panel.grid_remove()" in desktop_source
-    assert 'text="⌁  Diagnostics"' in desktop_source
+    assert 'text="Developer diagnostics"' in desktop_source
+    assert 'text="Chat inspector: "' in desktop_source
+    assert "command=toggle_inspector" in desktop_source
+    assert "self.chat_inspector_button.winfo_viewable()" in desktop_source
     assert "self._toggle_diagnostics" in desktop_source
 
     # The panel now renders exclusively from the typed projection.

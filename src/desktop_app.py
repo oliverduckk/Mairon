@@ -2977,11 +2977,15 @@ class MaironDesktopApp:
             self._render_diagnostics_panel()
 
     def _indicator(self):
-        state = getattr(self, "diagnostics_toggle_state_label", None)
-        if state is not None:
-            _foreground(state, self.theme, "accent_text" if self.diagnostics_visible else "muted",
-                        text="on" if self.diagnostics_visible else "off")
-
+        button = getattr(self, "chat_inspector_button", None)
+        if button is None:
+            return
+        if self._route == "diagnostics":
+            _foreground(button, self.theme, "accent_text" if self._chat_inspector else "muted",
+                        text="Chat inspector: " + ("on" if self._chat_inspector else "off"))
+            button.pack(side="right", padx=5)
+        else:
+            button.pack_forget()
 
     def _build_body(
         self,
@@ -3433,16 +3437,6 @@ class MaironDesktopApp:
 
         self.sidebar.bind("<Configure>", fit_status, add="+")
 
-        self._build_diagnostics_toggle(
-            sidebar_footer
-        )
-
-        self.themes_button = self._sidebar_item(
-            sidebar_footer,
-            "⚙  Themes",
-            command=self._open_themes,
-        )
-
         self.theme_notice = _skin(tk.Label(
             sidebar_footer, anchor="w", font=(self.font_family, 8),
         ), bg="surface", fg="warning_text")
@@ -3535,86 +3529,13 @@ class MaironDesktopApp:
 
         self.theme_paints.start(roles, presented)
 
-    def _build_diagnostics_toggle(
-        self,
-        parent,
-    ) -> None:
-        row = tk.Frame(
-            parent,
-            height=36,
-            cursor="hand2",
-        )
-        _skin(row, bg="surface")
-
-        row.pack(
-            fill="x",
-            padx=6,
-            pady=(
-                0,
-                2,
-            ),
-        )
-        row.pack_propagate(
-            False
-        )
-
-        label = tk.Label(
-            row,
-            text="⌁  Diagnostics",
-            font=(
-                self.font_family,
-                8 if self._compact_sidebar else 9,
-            ),
-            anchor="w",
-            cursor="hand2",
-        )
-        _skin(label, bg="surface", fg="secondary")
-        label.pack(
-            side="left",
-            fill="x",
-            expand=True,
-            padx=(
-                4,
-                1,
-            ),
-        )
-
-        state_label = tk.Label(
-            row,
-            text="off",
-            font=(
-                self.font_family,
-                8,
-            ),
-            cursor="hand2",
-        )
-        _skin(state_label, bg="surface", fg="muted")
-        state_label.pack(
-            side="right",
-            padx=3,
-        )
-
-        self.diagnostics_toggle_row = row
-        self.diagnostics_toggle_label = label
-        self.diagnostics_toggle_state_label = state_label
-        _keyboard_action(label, self._toggle_diagnostics)
-
-        for widget in (
-            row,
-            label,
-            state_label,
-        ):
-            widget.bind(
-                "<Button-1>",
-                lambda _event: self._toggle_diagnostics(),
-            )
-
-    def _toggle_diagnostics(
-        self,
-    ) -> None:
-        self._set_diagnostics_visible(
-            not self.diagnostics_visible
-        )
+    def _toggle_diagnostics(self):
+        if self._chat_active():
+            self._set_diagnostics_visible(not self.diagnostics_visible)
+        elif self._route == "diagnostics":
+            # Keep the full destination open. This only controls the companion in Chat.
+            self._chat_inspector = not self._chat_inspector
+            self._indicator()
 
     def _set_diagnostics_visible(
         self,
@@ -4471,18 +4392,15 @@ class MaironDesktopApp:
         # Reserve a readable scrolling viewport when Windows scales the fonts.
         # Shrink only spacing. The complete notice and both controls stay mapped.
         compact = panel.winfo_fpixels("1i") > 110
-        header = tk.Frame(
-            panel,
-        )
-        _skin(header, bg="surface")
-        header.pack(
+        self.diagnostics_toggle_row = _skin(tk.Frame(panel), bg="surface")
+        self.diagnostics_toggle_row.pack(
             fill="x",
             padx=14,
             pady=(2, 1) if compact else (12, 8),
         )
 
         _skin(tk.Label(
-            header,
+            self.diagnostics_toggle_row,
             text="Developer diagnostics",
             wraplength=190,
             font=(
@@ -4494,12 +4412,23 @@ class MaironDesktopApp:
             side="left"
         )
 
-        _skin(tk.Button(
-            header,
+        def close_panel():
+            if not self.diagnostics_close_button.winfo_viewable():
+                return
+            focused = self.root.focus_get()
+            while focused is not None and focused is not panel:
+                focused = focused.master
+            self._set_diagnostics_visible(False)
+            # Keyboard dismissal must not strand focus on the hidden inspector.
+            if focused is panel and hasattr(self, "centre"):
+                target = (self.sections_button if self.centre.history_visible
+                          else self.centre.links["overview"])
+                target.focus_set()
+
+        self.diagnostics_close_button = _skin(tk.Button(
+            self.diagnostics_toggle_row,
             text="×", pady=0 if compact else "1m", padx=2 if compact else "3m",
-            command=lambda: self._set_diagnostics_visible(
-                False
-            ),
+            command=close_panel,
             relief="flat",
             bd=0,
             cursor="hand2",
@@ -4507,9 +4436,19 @@ class MaironDesktopApp:
                 self.font_family,
                 11,
             ),
-        ), bg="surface", fg="muted").pack(
-            side="right"
-        )
+        ), bg="surface", fg="muted")
+        self.diagnostics_close_button.pack(side="right")
+
+        def toggle_inspector():
+            if self._route == "diagnostics" and self.chat_inspector_button.winfo_viewable():
+                self._toggle_diagnostics()
+
+        self.chat_inspector_button = _skin(tk.Button(
+            self.diagnostics_toggle_row, command=toggle_inspector, relief="flat",
+            cursor="hand2", bd=0, padx=5, pady=2, font=(self.font_family, 9),
+        ), bg="surface", fg="muted")
+        _keyboard_action(self.chat_inspector_button, self.chat_inspector_button.invoke)
+        _keyboard_action(self.diagnostics_close_button, self.diagnostics_close_button.invoke)
 
         _skin(tk.Label(
             panel,

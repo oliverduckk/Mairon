@@ -27,9 +27,8 @@ def run() -> None:
     )
     method = ast.get_source_segment(source, build_sidebar) or ""
 
-    # The permanent system controls must live in a dedicated bottom footer so
-    # reducing window height shrinks the scrollable history rather than hiding
-    # Themes/Diagnostics below the visible edge.
+    # Keep system observations visible regardless of history length.
+    # Theme and diagnostic actions now belong to the dedicated pages.
     assert "sidebar_footer = tk.Frame(" in method
     assert "self.sidebar_footer = sidebar_footer" in method
     assert 'side="bottom"' in method
@@ -48,8 +47,10 @@ def run() -> None:
     assert 'tk.Label(\n            sidebar_footer,\n            text="SYSTEM"' in method
     assert 'self.agent_label = tk.Label(\n            sidebar_footer,' in method
     assert 'self.model_label = tk.Label(\n            sidebar_footer,' in method
-    assert 'self._build_diagnostics_toggle(\n            sidebar_footer\n        )' in method
-    assert 'self._sidebar_item(\n            sidebar_footer,\n            "⚙  Themes"' in method
+    assert "_build_diagnostics_toggle" not in method and "themes_button" not in method
+    assert "command=self._open_themes" not in method and "_toggle_diagnostics" not in method
+    assert "open_editor=self._open_themes" in source
+    assert "self.chat_inspector_button = _skin(tk.Button(" in source
     assert 'tk.Label(\n            sidebar_footer,\n            text="v0.2-dev"' in method
 
     print("Mairon Phase 10.9.1 responsive sidebar footer tests: PASS")

@@ -23,7 +23,13 @@ import test_core_phase13_1_passive_sources as passive
 
 tk, ui, App, M = native.tk, native.ui, native.App, native.M
 ORDER = ("overview", "activity", "intake", "memory", "knowledge", "opinions",
-         "diagnostics", "usage", "devices", "email", "chat", "themes", "settings")
+         "identity", "diagnostics", "usage", "devices", "email", "chat", "models",
+         "themes", "settings")
+assert cc.TITLES["identity"] == "Identity & Personality"
+assert cc.TITLES["models"] == "Models & Routing"
+assert tuple(keys for _, keys in cc.GROUPS) == (
+    ("activity", "intake"), ("memory", "knowledge", "opinions", "identity"),
+    ("diagnostics", "usage", "devices"), ("email", "chat"), ("models", "themes", "settings"))
 assert tuple(cc.TITLES) == ORDER
 assert tuple(k for _, keys in cc.GROUPS for k in keys) == ORDER[1:]
 assert tuple(name for name, _ in cc.GROUPS) == (
@@ -241,6 +247,12 @@ def domains(app):
                 with fx.armed(M) as (attempts, _):
                     for key in sequence:
                         select(app, key)
+                        if key in ("identity", "models"):
+                            assert app._scheduled is None
+                            epoch = app.centre.epoch
+                            select(app, key)
+                            app.root.update_idletasks()
+                            assert app.centre.epoch == epoch and app._scheduled is None
                         if key in ("overview", "diagnostics"):
                             settled(app)
                             w = app.centre.overview_text if key == "overview" else app.diagnostics_event_text
@@ -285,7 +297,7 @@ def product(app):
                 assert not shell.select(key)
                 assert shell.destination == ORDER[-1]
         record("R03", approval=kind, transitions=transitions, attempts=dict(hits.count))
-        assert not hits.count and transitions == 169
+        assert not hits.count and transitions == 225
     record("R08", inspected=dict(cc.EXPLANATIONS), active_controls=0)
 
 
@@ -326,14 +338,53 @@ def interact(app):
             activate(shell.back, True)
             assert shell.history_visible and app.history_body.winfo_viewable()
         select(app, "overview")
-        activate(shell.details, True)
+        assert not any("Diagnostics" in str(w["text"]) for w in native.widget_tree(shell.overview)
+                       if isinstance(w, tk.Button))
+        assert not any(any(s in str(w["text"]) for s in ("Themes", "Diagnostics"))
+                       for w in native.widget_tree(app.sidebar_footer)
+                       if isinstance(w, (tk.Label, tk.Button)))
+        activate(shell.links["diagnostics"], True)
         mapped(app, "diagnostics")
         activate(shell.groups[2], True)
         assert shell.destination == "diagnostics" and not shell.links["diagnostics"].winfo_viewable()
         activate(shell.groups[2], True)
         select(app, "overview")
-        activate(app.diagnostics_toggle_label, True)
+        activate(shell.links["diagnostics"])
         mapped(app, "diagnostics")
+        saved = presentation(app)
+        control = app.chat_inspector_button
+        assert not app._chat_inspector and control["text"] == "Chat inspector: off"
+        for active in (True, False):
+            activate(control, active)
+            assert app._chat_inspector is active and app.diagnostics_visible
+            assert control["text"] == "Chat inspector: " + ("on" if active else "off")
+            assert control._paint_binding.roles["fg"] == ("accent_text" if active else "muted")
+            assert shell.destination == "diagnostics"
+            activate(shell.links["chat"], True)
+            assert shell.destination == "chat" and app.chat.winfo_viewable()
+            assert bool(app.diagnostics_panel.winfo_viewable()) == active
+            assert not control.winfo_viewable()
+            control.invoke()
+            assert app._chat_inspector is active
+            activate(app.sections_button, True)
+            activate(shell.links["diagnostics"], True)
+            mapped(app, "diagnostics")
+            assert app._chat_inspector is active and presentation(app) == saved
+        activate(control, True)
+        activate(shell.links["chat"], True)
+        assert app.diagnostics_close_button.winfo_viewable()
+        activate(app.diagnostics_close_button, True)
+        mapped(app, "chat")
+        assert root.focus_get() is app.sections_button and app.sections_button.winfo_viewable()
+        assert not app._chat_inspector and not app.diagnostics_visible
+        select(app, "diagnostics")
+        assert control["text"] == "Chat inspector: off"
+        activate(app.diagnostics_close_button, True)
+        mapped(app, "overview")
+        assert root.focus_get() is shell.links["overview"] and root.focus_get().winfo_viewable()
+        assert not app._chat_inspector and presentation(app) == saved
+        record("C_NAV", inspector_states=["off", "on", "off"], chat_close=True,
+               full_close="overview", attempts=dict(hits.count))
         assert not app._fixture_errors, app._fixture_errors
     record("R05", mask=shell.mask, keyboard_pointer=True, attempts=dict(hits.count))
     assert not hits.count
@@ -395,7 +446,7 @@ def cycle(app):
         root.deiconify()
         native.spin(root, lambda: root.winfo_viewable())
         settled(app)
-        assert len(shell._scroll) <= 9
+        assert len(shell._scroll) == 11 and set(shell._scroll) == set(cc.EXPLANATIONS)
         assert shell._timer is None and app._scheduled is None
         assert initial == counts(), (initial, counts())
     assert not hits.count and not app._fixture_errors

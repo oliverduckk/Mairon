@@ -10,16 +10,18 @@ from navigation_preferences import NavigationWorker
 # commands, module names, paths or text to display.
 GROUPS = (
     ("Work", ("activity", "intake")),
-    ("Personal State", ("memory", "knowledge", "opinions")),
+    ("Personal State", ("memory", "knowledge", "opinions", "identity")),
     ("Operations", ("diagnostics", "usage", "devices")),
     ("Communications", ("email", "chat")),
-    ("Configuration", ("themes", "settings")),
+    ("Configuration", ("models", "themes", "settings")),
 )
 TITLES = MappingProxyType({
     "overview": "Overview", "activity": "Activity Centre", "intake": "Intake",
     "memory": "Memory", "knowledge": "Knowledge", "opinions": "Opinions",
+    "identity": "Identity & Personality",
     "diagnostics": "Diagnostics", "usage": "Usage & Cost", "devices": "Devices",
-    "email": "Email", "chat": "Chat & History", "themes": "Themes", "settings": "Settings",
+    "email": "Email", "chat": "Chat & History",
+    "models": "Models & Routing", "themes": "Themes", "settings": "Settings",
 })
 EXPLANATIONS = MappingProxyType({
     "activity": "Queue status and progress are unavailable. Task controls require "
@@ -30,10 +32,30 @@ EXPLANATIONS = MappingProxyType({
     "memory": "Memory review and corrections require verified ownership and history.",
     "knowledge": "Knowledge sources and revision history are unavailable here.",
     "opinions": "Opinion history and revisions are unavailable here.",
+    "identity": "Mairon keeps his identity across models. "
+                "His Regis-inspired style adapts humour, wit and sarcasm to the social "
+                "context while respecting behavioural boundaries. Grounded callbacks "
+                "to shared history help sustain a long-term relationship.\n\n"
+                "Future controls will allow review and authorised adjustments to how "
+                "Mairon interacts. No inspection or editing is available here. Opinions "
+                "covers his evolving preferences, rankings, viewpoints and commitments.",
     "usage": "Tokens, quotas and cost are not instrumented.",
     "devices": "Device inventory, pairing and current health are unavailable.",
     "email": "Mail access is unavailable in this view. Connecting a mailbox requires "
              "separate permission.",
+    "models": "Model controls are planned. This page cannot inspect or run models.\n\n"
+              "The planned primary host is Mairon’s dedicated always-on device. The gaming PC "
+              "with an RTX 5080 can supplement it for heavier work. A future library "
+              "will show qualified models on both devices and explicitly approved cloud "
+              "providers, with capabilities, availability, performance evidence and "
+              "resource needs.\n\n"
+              "Plans include local-only operation, automatic model choice by task, "
+              "manual choice per prompt or conversation and reasoning-effort preferences where supported. "
+              "Chat has no model selector yet.\n\n"
+              "Waking the PC or using PC or cloud inference requires explicit permission for "
+              "that use. Installation or availability grants no permission. Core retains "
+              "Mairon’s identity, personality, memories, opinions, security policies "
+              "and conversational continuity across models.",
     "settings": "General configuration is unavailable here. Themes and navigation layout "
                 "have separate controls.",
 })
@@ -242,8 +264,6 @@ class ControlCentre:
         controls.grid(row=1, column=0, sticky="w", pady=4)
         self.refresh = self._button(controls, "Refresh", refresh)
         self.refresh.pack(side="left")
-        self.details = self._button(controls, "Diagnostics", lambda: self.select("diagnostics"))
-        self.details.pack(side="left", padx=6)
         self.themes, self.theme_text = self._reader(parent)
         self.editor = self._button(self.themes, "Open theme editor", open_editor)
         self.editor.grid(row=1, column=0, sticky="w", pady=4)
