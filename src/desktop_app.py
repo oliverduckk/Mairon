@@ -39,6 +39,7 @@ from mairon_theme import (
     resolve_palette,
 )
 from theme_editor import ThemeController
+from control_centre import ControlCentre
 from research.research_delivery import (
     is_research_delivery_turn,
 )
@@ -86,6 +87,20 @@ class _CapturedEvents(NamedTuple):
     dropped: bool
 
 
+def _display_only(method):
+    """A damaged view cannot revoke the operation which supplied an observation."""
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except Exception:
+            self._cancel_projection()
+            self._clear_targets()
+            if self._can_display():
+                self._paint_diagnostics("Unavailable")
+    return run
+
+
 def _presentation(method):
     """Contain failures of observation and widget code only, never application work."""
     @wraps(method)
@@ -104,6 +119,145 @@ def _presentation(method):
             except Exception:  # Secondary failure in diagnostic cleanup only.
                 pass
     return run
+
+
+# The summary reads only the accepted v1 envelope. No text scraping, second
+# collection or interpretation of a friendly status as ongoing service health.
+_OVERVIEW_FIELDS = (
+    ("application", "app_status", "Local model", ("configured",),
+     (diag.DEFAULT_MODEL, "other_configured", "unknown")),
+    ("application", "app_status", "Cloud client", ("object_presence",),
+     ("present", "absent", "unknown")),
+    ("agent", "startup_check", "Agent at startup", ("recorded_check", "unobserved"),
+     ("succeeded", "unavailable", "unknown")),
+    ("desktop", "ui_flags", "Approval", ("sampled_flags",), diag.PENDING),
+    ("desktop", "ui_flags", "Desktop", ("sampled_flags",),
+     ("idle", "busy", "recording", "speaking", "busy, recording", "busy, speaking",
+      "recording, speaking", "busy, recording, speaking")),
+    ("desktop", "desktop_event", "Build", ("unobserved",), ("unknown",)),
+    ("desktop", "desktop_event", "Health, GPU, tokens, cost", ("unobserved",), ("no producer",)),
+    ("desktop", "desktop_event", "Saved history", ("unobserved",), ("no admitted reader",)),
+    ("desktop", "desktop_event", "Saved research", ("unobserved",), ("no admitted reader",)),
+    ("response", "app_final_timer", "Last Response",
+     ("unobserved", "measured_active", "measured_finalisation"),
+     (*diag.LABELS, "No eligible answer this visit")),
+)
+_CLOSE_NOTE = ("Closing Mairon closes this desktop. It tries to stop an Agent it started. "
+               "Work may stop or may already have taken effect. Closing does not cancel "
+               "a task or confirm that you saw a result.")
+
+
+def _utc_stamp(value):
+    if value is None:
+        return "unavailable"
+    if (type(value) is not str or len(value) != 24 or not value.endswith("Z")
+            or datetime.fromisoformat(value).isoformat(timespec="milliseconds") != value[:-1] + "+00:00"):
+        raise ValueError("invalid stamp")
+    return value
+
+
+def _compact_overview(payload, cursor, projected):
+    if (type(payload) is not bytes or len(payload) > diag.MAX_BYTES or
+            type(cursor) is not diag.Projection or not 10 <= len(cursor.parts) <= 100 or
+            len(cursor.parts) != cursor.count):
+        raise ValueError("unsupported projection")
+    boundary = b',"rows":['
+    at = payload.find(boundary, 0, diag.HEADER_BYTES)
+    if at < 0:
+        raise ValueError("missing projection header")
+    header = json.loads(payload[:at] + b"}")
+    cov = cursor.coverage
+    if (header != dict(projection_version=1, source_version=1, host="local_pc", dataset="operating",
+                       revision=cursor.revision, coverage=cov, sampled_at_utc=cursor.at.iso(),
+                       projected_at_utc=projected.iso()) or
+            any(type(header[k]) is not int for k in ("projection_version", "source_version")) or
+            cov["window"] != "active_visit" or cov["state"] not in ("available", "unavailable", "empty")
+            or (cov["timing_cap"], cov["event_cap"], cov["row_cap"]) != (80, 10, 100)
+            or any(type(cov[k]) is not bool for k in ("partial", "truncated", "events_truncated"))
+            or any(type(cov[k]) is not int or not 0 <= cov[k] <= limit
+                   for k, limit in (("sample_count", 80), ("event_count", 10)))
+            or 10 + cov["sample_count"] + cov["event_count"] != cursor.count):
+        raise ValueError("inconsistent coverage")
+    position = at + len(boundary)
+    rows = []
+    for i, (domain, producer, name, bases, values) in enumerate(_OVERVIEW_FIELDS):
+        part = cursor.parts[i]
+        if (type(part) is not bytes or len(part) > diag.ROW_BYTES
+                or not payload.startswith(part, position)):
+            raise ValueError("mismatched row")
+        position += len(part)
+        if not payload.startswith(b"," if i + 1 < cursor.count else b"]}", position):
+            raise ValueError("incomplete row")
+        position += 1
+        row = json.loads(part)
+        age = row["age_ms"]
+        if ((row["domain"], row["producer"], row["category"]) != (domain, producer, name)
+                or row["scope"] != ("active_visit" if i in (3, 9) else "process")
+                or row["basis"] not in bases or row["value"] not in values
+                or row["availability"] not in ("available", "unavailable", "not_instrumented")
+                or row["freshness"] not in ("recorded", "unknown", "current", "stale", "historical")
+                or row["reason"] not in (None, *diag.REASONS)
+                or age is not None and (type(age) is not int or not 0 <= age < 2**63)):
+            raise ValueError("unsupported field")
+        _utc_stamp(row["source_at_utc"])
+        _utc_stamp(row["observed_at_utc"])
+        if i == 0 and row["backend"] not in ("ollama", "unknown"):
+            raise ValueError("unsupported configuration")
+        if i == 9:
+            if cursor.has_answer:
+                if (row["status"] != "answered" or row["channel"] not in diag.CHANNELS
+                        or row["value"] not in diag.LABELS
+                        or row["seconds"] is not None and diag.duration(row["seconds"]) is None
+                        or (row["seconds"] is None) != (row["basis"] == "unobserved")):
+                    raise ValueError("unsupported response")
+            elif row["availability"] != "unavailable" or "seconds" in row:
+                raise ValueError("missing response")
+        rows.append(row)
+    model, cloud, agent, approval, activity = rows[:5]
+    last = rows[9]
+    stamp = lambda row: _utc_stamp(row["source_at_utc"])
+    received = lambda row: _utc_stamp(row["observed_at_utc"])
+    age = agent["age_ms"]
+    recency = "age unknown" if age is None else f"{age // 1000}s old at sample"
+    response = "Unavailable · " + (last["reason"] or "unknown").replace("_", " ")
+    if cursor.has_answer:
+        basis = {"measured_active": "active response-ready", "measured_finalisation": "finalisation only",
+                 "unobserved": "unmeasured"}[last["basis"]]
+        response = (f"Answered · {last['value']} (APP label) · {last['channel']}\n"
+                    f"{diag.seconds_text(last['seconds'])} · {basis}\n"
+                    f"Source {stamp(last)} · observed {received(last)}")
+    coverage = f"{cov['sample_count']}/80 timings · {cov['state']}"
+    if cov["sample_count"]:
+        coverage += f"\n{_utc_stamp(cov['oldest'])} to {_utc_stamp(cov['newest'])}"
+    if cov["truncated"]:
+        coverage += " · earlier timings omitted"
+    if cov["partial"]:
+        coverage += " · incomplete"
+    events = ("Events unavailable" if cursor.revision is None else
+              f"{cov['event_count']}/10 operational events")
+    if cov["events_truncated"]:
+        events += " · earlier events omitted"
+    text = "\n\n".join((
+        f"PC local · sampled {cursor.at.iso()}\nRefreshed {projected.iso()}",
+        f"Desktop only · {activity['value']}\nApproval · {approval['value']}",
+        f"Configured · {model['availability']}\nLocal model · {model['value'].replace('_', ' ')}"
+        f" · backend {model['backend']}\nCloud client object · {cloud['value']} (connectivity unknown)"
+        f"\nConfiguration sample {stamp(model)}",
+        f"Agent at startup · {agent['value']} · {agent['freshness']}\n"
+        f"Source {stamp(agent)} · observed {received(agent)}\n{recency} · no continuing health check",
+        "Last Response · historical\n" + response,
+        "This visit only\n" + coverage + "\n" + events +
+        "\nTimings exclude approval waits, display, playback and delivery.",
+        "Build unavailable · no verified publication\n"
+        "The footer label v0.2-dev is historical UI text. It does not identify the running build.\n"
+        "Health, GPU, tokens and cost not instrumented"
+        "\nSaved history and saved research diagnostics unavailable.",
+        _CLOSE_NOTE,
+    ))
+    if len(text.encode("utf8")) > 8192:
+        raise diag.LimitError("oversize")
+    return text
+
 
 CREATE_NO_WINDOW = getattr(
     subprocess,
@@ -2564,8 +2718,11 @@ class MaironDesktopApp:
     def __init__(
         self,
         root: tk.Tk,
+        *,
+        initial_destination: str = "chat",
     ):
         self.root = root
+        self._initial_destination = initial_destination
         self.theme_controller = ThemeController(root, self._preview_theme)
         self.theme = dict(self.theme_controller.roles)
 
@@ -2648,11 +2805,13 @@ class MaironDesktopApp:
         self._init_diagnostics()
         self._build_ui()
         self.theme_controller.cancel_paint = self.theme_paints.cancel
+        self.centre.start()
 
         if self.native_windows_chrome:
             self.root.bind(
                 "<Map>",
                 self._on_window_map,
+                add="+",
             )
 
             self._schedule_chrome(80, self._apply_windows_titlebar_theme)
@@ -2666,6 +2825,8 @@ class MaironDesktopApp:
             "warning_text",
         )
 
+        self._agent_check_pending = True
+        self._fit_footer()
         threading.Thread(
             target=self._bootstrap,
             daemon=True,
@@ -2699,6 +2860,128 @@ class MaironDesktopApp:
         )
 
         self._build_body()
+
+        self._chat_inspector = self.diagnostics_visible
+        self._route = None
+        self._switching = False
+        self._mounted_page = None
+        self.centre = ControlCentre(
+            self.sidebar, self.main_area, skin=_skin, scrollbar=ThemedScrollbar,
+            font=self.font_family, transition=self._change_route,
+            refresh=self._render_diagnostics_panel, open_editor=self._open_themes,
+            approval_focus=self._focus_approval,
+            initial_destination=getattr(self, "_initial_destination", "chat"),
+        )
+        self._change_route()
+        if hasattr(self, "theme_controller"):
+            self._theme_status()
+        self.root.bind("<Unmap>", self._root_visibility, add="+")
+        self.root.bind("<Map>", self._root_visibility, add="+")
+
+    def _focus_approval(self):
+        if self.pending_approval and self.approval_view.winfo_viewable():
+            self.approval_view.focus_set()
+
+    def _chat_active(self):
+        return getattr(self, "_route", None) in (None, "chat")
+
+    def _focus_composer(self):
+        if not self._chat_active():
+            return
+        if hasattr(self, "centre"):
+            if not self.input.winfo_viewable():
+                return
+            focus = self.root.focus_get()
+            if focus not in (None, self.root, self.input, self.send_button, self.voice_button):
+                return
+        self.input.focus_set()
+
+    def _sync_activity(self):
+        if hasattr(self, "centre"):
+            # The header cue is optional. It has no role in presenting or
+            # resolving the actual decision in the persistent approval panel.
+            try:
+                self.centre.set_activity(self.voice_recording, self.pending_approval)
+            except tk.TclError:
+                # A damaged cue must not keep a stale action on screen.
+                for cue in (self.centre.approval, self.centre.microphone):
+                    try:
+                        cue.grid_remove()
+                    except tk.TclError:
+                        pass
+
+    def _root_visibility(self, event):
+        if event.widget is self.root and not self._switching and not self._closing_diagnostics:
+            visible = bool(self.root.winfo_ismapped())
+            if self._unmapped == visible:
+                self._panel_mapped(visible)
+
+    def _change_route(self):
+        centre = self.centre
+        rail = self.history_body if centre.history_visible else centre.rail
+        other = centre.rail if centre.history_visible else self.history_body
+        if other.winfo_manager():
+            other.pack_forget()
+        if not rail.winfo_manager():
+            rail.pack(side="top", fill="both", expand=True)
+        if self._route != centre.destination:
+            self._switching = True
+            try:
+                self._place_destination(centre)
+            finally:
+                self._switching = False
+        focus = self.root.focus_get()
+        if focus is not None and focus.winfo_toplevel() is self.root:
+            # A hidden widget must not continue receiving Return or Space.
+            part = focus
+            while part is not self.root:
+                if not part.winfo_manager():
+                    self.root.focus_set()
+                    break
+                part = part.master
+
+    def _place_destination(self, centre):
+        old = self._route
+        deadline = self._deadline if self._can_display() else None
+        self._cancel_projection()
+        self._clear_targets()
+        self._route = centre.destination
+        chat = self._chat_active()
+        self.diagnostics_visible = self._route == "diagnostics" or (chat and self._chat_inspector)
+        if self._mounted_page is not None:
+            self._mounted_page.grid_remove()
+        self._mounted_page = centre.page
+        if old == "diagnostics" or self.diagnostics_panel.winfo_manager():
+            self.diagnostics_panel.grid_remove()
+        for widget in (self.chat_header, self.chat, self.composer_shell):
+            if chat:
+                widget.grid()
+            else:
+                widget.grid_remove()
+        if chat:
+            centre.header.grid_remove()
+            if self._chat_inspector:
+                self.diagnostics_panel.grid(row=1, column=1, columnspan=1, sticky="ns",
+                                            padx=(0, 30), pady=(0, 8))
+        else:
+            centre.header.grid(row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(9, 5))
+            if self._route == "diagnostics":
+                self.diagnostics_panel.grid(row=1, column=0, columnspan=2, sticky="nsew",
+                                            padx=14, pady=(0, 10))
+            else:
+                centre.page.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=14, pady=(0, 10))
+        self._sync_activity()
+        self._indicator()
+        if self._can_display():
+            self._deadline = deadline
+            self._render_diagnostics_panel()
+
+    def _indicator(self):
+        state = getattr(self, "diagnostics_toggle_state_label", None)
+        if state is not None:
+            _foreground(state, self.theme, "accent_text" if self.diagnostics_visible else "muted",
+                        text="on" if self.diagnostics_visible else "off")
+
 
     def _build_body(
         self,
@@ -2805,6 +3088,8 @@ class MaironDesktopApp:
         # Large Tk fonts share the same 600 px minimum client height.
         # Reclaim vertical padding for history without reducing hit targets.
         compact = sidebar.winfo_fpixels("1i") > 110
+        self._compact_sidebar = compact
+        self._startup_failed = False
 
         if manage_geometry:
             sidebar.grid(
@@ -2830,6 +3115,8 @@ class MaironDesktopApp:
         )
         self.sidebar_footer = sidebar_footer
 
+        self.history_body = _skin(tk.Frame(sidebar), bg="surface")
+        sidebar = self.history_body
         heading = tk.Frame(
             sidebar,
         )
@@ -2837,7 +3124,7 @@ class MaironDesktopApp:
 
         heading.pack(
             fill="x",
-            padx=10,
+            padx=5 if compact else 10,
             pady=(2, 1) if compact else (10, 6),
         )
 
@@ -2862,7 +3149,7 @@ class MaironDesktopApp:
 
         brand_text.pack(
             side="left",
-            padx=10,
+            padx=4 if compact else 10,
         )
 
         _skin(tk.Label(
@@ -2870,7 +3157,7 @@ class MaironDesktopApp:
             text="Mairon",
             font=(
                 self.font_family,
-                13,
+                11 if compact else 13,
                 "bold",
             ),
         ), bg="surface", fg="text_primary").pack(
@@ -2905,12 +3192,13 @@ class MaironDesktopApp:
         self._sidebar_item(
             sidebar,
             "＋  New Chat",
-            command=self._new_chat,
+            command=lambda: self._new_chat() if self.centre.history_visible else None,
         )
 
-        self._sidebar_item(
+        self.sections_button = self._sidebar_item(
             sidebar,
-            "◉  Chat",
+            "‹  All sections",
+            command=lambda: self.centre.show_sections(),
             selected=True,
         )
 
@@ -2941,6 +3229,7 @@ class MaironDesktopApp:
         )
         _skin(search_shell, bg="surface_hover", highlightbackground="edge")
 
+
         search_shell.pack(
             fill="x",
             padx=6,
@@ -2964,13 +3253,14 @@ class MaironDesktopApp:
 
         self.history_search_entry = tk.Entry(
             search_shell,
+            exportselection=False,
             textvariable=self.history_search_var,
             relief="flat",
             bd=0,
             highlightthickness=0,
             font=(
                 self.font_family,
-                9,
+                8 if compact else 9,
             ),
         )
         _skin(self.history_search_entry, bg="surface_hover", fg="muted")
@@ -3015,11 +3305,7 @@ class MaironDesktopApp:
         )
         _skin(self.recent_chats_canvas, bg="surface")
 
-        self.recent_chats_canvas.pack(
-            side="left",
-            fill="both",
-            expand=True,
-        )
+
 
         self.recent_chats_scrollbar = ThemedScrollbar(
             history_viewport,
@@ -3038,6 +3324,7 @@ class MaironDesktopApp:
                 4,
             ),
         )
+        self.recent_chats_canvas.pack(side="left", fill="both", expand=True)
 
         self.recent_chats_canvas.configure(
             yscrollcommand=(
@@ -3104,10 +3391,10 @@ class MaironDesktopApp:
 
         self.agent_label = tk.Label(
             sidebar_footer,
-            text="●  Desktop Agent: checking",
+            text="●  Agent startup: unknown",
             font=(
                 self.font_family,
-                9,
+                8 if compact else 9,
             ),
             anchor="w",
         )
@@ -3124,7 +3411,7 @@ class MaironDesktopApp:
             text="Local model: starting",
             font=(
                 self.font_family,
-                9,
+                8 if compact else 9,
             ),
             anchor="w",
             justify="left",
@@ -3139,11 +3426,12 @@ class MaironDesktopApp:
         )
 
         def fit_status(event):
-            width = max(64, event.width - 26)
+            width = max(64, event.width - 22)
             self.agent_label.configure(wraplength=width)
             self.model_label.configure(wraplength=width)
+            self._fit_footer()
 
-        sidebar.bind("<Configure>", fit_status, add="+")
+        self.sidebar.bind("<Configure>", fit_status, add="+")
 
         self._build_diagnostics_toggle(
             sidebar_footer
@@ -3158,9 +3446,6 @@ class MaironDesktopApp:
         self.theme_notice = _skin(tk.Label(
             sidebar_footer, anchor="w", font=(self.font_family, 8),
         ), bg="surface", fg="warning_text")
-        if hasattr(self, "theme_controller"):
-            self.theme_controller.on_status = self._theme_status
-            self._theme_status()
 
         _skin(tk.Label(
             sidebar_footer,
@@ -3174,14 +3459,59 @@ class MaironDesktopApp:
             padx=14,
             pady=(1, 1) if compact else (3, 5),
         )
+        if hasattr(self, "theme_controller"):
+            self.theme_controller.on_status = self._theme_status
+            self._theme_status()
+
+    def _fit_footer(self):
+        # Keep the complete published observations in Overview at every width.
+        # On a narrow rail reserve space for one full history entry and its heading.
+        if not hasattr(self, "sidebar"):
+            return
+        narrow = self.sidebar.winfo_width() < (255 if self._compact_sidebar else 190)
+        agent_result = self._agent_sample[0] if self._agent_sample else None
+        config = self._config_sample if self.application is self._config_owner else None
+        if agent_result is None:
+            role = "muted"
+            if self._agent_check_pending and self.application is None and not self._startup_failed:
+                agent = "Checking Agent" if narrow else "●  Desktop Agent: checking"
+            else:
+                agent = "Agent unknown" if narrow else "●  Agent startup: unknown"
+        else:
+            role = "success_text" if agent_result else "danger_text"
+            if narrow:
+                agent = "Boot ping · yes" if agent_result else "Boot ping · no"
+            else:
+                agent = "●  Agent startup: reached" if agent_result else "●  Agent startup: unavailable"
+        if self._startup_failed:
+            model = "Startup failed"
+        elif config is None:
+            model = "Model unknown" if self.application else ("Model starting" if narrow else "Local model: starting")
+        else:
+            _, local, client, _ = config
+            if narrow:
+                name = local if local == diag.DEFAULT_MODEL else ("Other model" if local == "other_configured" else "Unknown model")
+                model = name + "\nClient " + ("unknown" if client is None else "present" if client else "absent")
+            else:
+                cloud = "unknown" if client is None else "present" if client else "absent"
+                model = "Configured: " + local + "\nCloud client " + cloud
+        _foreground(self.agent_label, self.theme, role, text=agent)
+        self.model_label.configure(text=model)
+
 
     def _theme_status(self):
-        notice = self.theme_controller.summary
-        if notice:
-            self.theme_notice.configure(text=notice)
-            self.theme_notice.pack(fill="x", padx=16)
+        controller = self.theme_controller
+        notice = controller.summary
+        editor = controller.editor
+        preview = editor is not None and editor.dirty
+        if hasattr(self, "centre"):
+            self.centre.set_theme_notice(("Temporary preview · " if preview else "") + notice)
+        if notice or preview:
+            # Share the version line so a warning cannot push history off screen.
+            self.theme_notice.configure(text=notice or "Preview")
+            self.theme_notice.place(relx=1, rely=1, x=-5, y=-1, anchor="se")
         else:
-            self.theme_notice.pack_forget()
+            self.theme_notice.place_forget()
 
     def _open_themes(self):
         if not hasattr(self, "theme_controller"):
@@ -3200,6 +3530,8 @@ class MaironDesktopApp:
         def presented(success):
             self._apply_windows_titlebar_theme()
             done(success)
+            if hasattr(self, "theme_controller") and not self.theme_controller.closed:
+                self._theme_status()
 
         self.theme_paints.start(roles, presented)
 
@@ -3231,7 +3563,7 @@ class MaironDesktopApp:
             text="⌁  Diagnostics",
             font=(
                 self.font_family,
-                9,
+                8 if self._compact_sidebar else 9,
             ),
             anchor="w",
             cursor="hand2",
@@ -3288,6 +3620,10 @@ class MaironDesktopApp:
         self,
         visible: bool,
     ) -> None:
+        if not self._chat_active():
+            self.centre.select("diagnostics" if visible else "overview")
+            return
+        self._chat_inspector = bool(visible)
         self.diagnostics_visible = bool(
             visible
         )
@@ -3300,22 +3636,21 @@ class MaironDesktopApp:
 
         if panel is not None:
             if self.diagnostics_visible:
-                panel.grid()
+                if hasattr(self, "centre"):
+                    panel.grid(row=1, column=1, columnspan=1, sticky="ns", padx=(0, 30), pady=(0, 8))
+                else:
+                    panel.grid()
             else:
                 panel.grid_remove()
-        self._panel_mapped(self.diagnostics_visible)
-
-        state_label = getattr(
-            self,
-            "diagnostics_toggle_state_label",
-            None,
-        )
-
-        if state_label is not None:
-            _foreground(
-                state_label, self.theme, "accent_text" if self.diagnostics_visible else "muted",
-                text="on" if self.diagnostics_visible else "off",
-            )
+        if self.diagnostics_visible:
+            if not hasattr(self, "centre"):
+                self._panel_mapped(True)
+            else:
+                self._render_diagnostics_panel()
+        else:
+            self._cancel_projection()
+            self._paint_diagnostics("")
+        self._indicator()
 
     def _restore_sidebar_sash(
         self,
@@ -3591,6 +3926,7 @@ class MaironDesktopApp:
         )
         _skin(header, bg="app_bg")
 
+        self.chat_header = header
         header.grid(
             row=0,
             column=0,
@@ -3826,6 +4162,7 @@ class MaironDesktopApp:
         )
         _skin(composer_shell, bg="app_bg")
 
+        self.composer_shell = composer_shell
         composer_shell.grid(
             row=4,
             column=0,
@@ -3952,6 +4289,7 @@ class MaironDesktopApp:
             relief="flat",
             bd=0,
             wrap="word",
+            exportselection=False,
             undo=True,
             font=(
                 self.font_family,
@@ -4071,6 +4409,8 @@ class MaironDesktopApp:
         )
 
         def wrap_main(event):
+            if not self._chat_active():
+                return
             # The diagnostics column shares the available width. Keep the
             # existing panel sizes and let the central text use the margins.
             width = main.grid_bbox(0, 1)[2]
@@ -4197,8 +4537,12 @@ class MaironDesktopApp:
             panel, text="Refresh", pady=1 if compact else "1m", command=self._render_diagnostics_panel,
             font=(self.font_family, 9), relief="flat", cursor="hand2",
         ), bg="surface_hover", fg="text_primary").pack(fill="x", padx=14, pady=(0, 2 if compact else 8))
-        panel.bind("<Unmap>", lambda event: self._panel_mapped(False))
-        panel.bind("<Map>", lambda event: self._panel_mapped(True))
+        def visibility(event):
+            if not hasattr(self, "centre") and self.diagnostics_visible:
+                self._panel_mapped(bool(panel.winfo_ismapped()))
+
+        panel.bind("<Unmap>", visibility)
+        panel.bind("<Map>", visibility)
         event_text = tk.Text(
             panel,
             height=9, width=1,
@@ -4229,6 +4573,7 @@ class MaironDesktopApp:
         self.diagnostics_visible = False
         self._closing_diagnostics = False
         self._unmapped = False
+        self._agent_check_pending = False
         self._agent_sample = None
         self._config_owner = self._config_sample = None
         self._approval_kind = "unknown"
@@ -4239,7 +4584,8 @@ class MaironDesktopApp:
         self._generation = 0
 
     def _can_display(self):
-        return self.diagnostics_visible and not self._closing_diagnostics and not self._unmapped
+        consumer = self.diagnostics_visible or getattr(self, "_route", None) == "overview"
+        return consumer and not self._closing_diagnostics and not self._unmapped
 
     def _eligible(self):
         sid = self.current_session_id
@@ -4258,8 +4604,39 @@ class MaironDesktopApp:
             except tk.TclError:
                 pass
 
+    def _clear_targets(self):
+        self._write_diagnostic_text(self.diagnostics_event_text, "")
+        if hasattr(self, "centre"):
+            self._write_diagnostic_text(self.centre.overview_text, "")
+
     def _paint_diagnostics(self, text):
-        widget = self.diagnostics_event_text
+        if getattr(self, "_route", None) == "overview":
+            self._write_diagnostic_text(self.centre.overview_text, text)
+        else:
+            self._write_diagnostic_text(self.diagnostics_event_text, text)
+
+    @staticmethod
+    def _write_diagnostic_text(widget, text):
+        try:
+            MaironDesktopApp._replace_diagnostic_text(widget, text)
+        except tk.TclError:
+            # Do not leave previously painted, potentially ineligible data mapped.
+            try:
+                # Deleting from a disabled Tk Text silently does nothing.
+                # The failed write may have disabled it again in finally.
+                widget.configure(state="normal")
+                widget.delete("1.0", "end")
+                if widget.index("end-1c") != "1.0":
+                    raise tk.TclError("Unable to clear retired observation")
+                if text:
+                    widget.insert("1.0", "Unavailable")
+                widget.configure(state="disabled")
+            except tk.TclError:
+                if widget.winfo_exists():
+                    widget.destroy()
+
+    @staticmethod
+    def _replace_diagnostic_text(widget, text):
         widget.config(state="normal")
         try:
             widget.delete("1.0", "end")
@@ -4276,6 +4653,8 @@ class MaironDesktopApp:
         # APP configuration outlives individual visits, including the revoke/bind gap.
         if self._closing_diagnostics or self.application is not self._config_owner:
             self._config_owner = self._config_sample = None
+            if not self._closing_diagnostics:
+                self._fit_footer()
         self._visit = self._selection = self._diagnostic_owner = None
         self._window = self._ticket = None
         self._approval_kind = "unknown"
@@ -4416,13 +4795,18 @@ class MaironDesktopApp:
 
     @_presentation
     def _observe_agent(self, ready, stamp):
+        self._agent_check_pending = False
+        self._agent_sample = None
         if type(ready) is bool and type(stamp) is diag.Instant:
-            self._agent_sample = ready, stamp, diag.now()
-        else:
-            self._agent_sample = None
+            try:
+                receipt = diag.now()
+            except (OSError, ValueError, OverflowError, RuntimeError):
+                receipt = None
+            if type(receipt) is diag.Instant and diag.age_ms(stamp, receipt) is not None:
+                self._agent_sample = ready, stamp, receipt
         self._render_diagnostics_panel()
 
-    @_presentation
+    @_display_only
     def _panel_mapped(self, visible):
         self._unmapped = not visible
         if visible:
@@ -4436,7 +4820,7 @@ class MaironDesktopApp:
             marker = self._scheduled = object()
             self._after_id = self.root.after(1, lambda: self._project_slice(marker))
 
-    @_presentation
+    @_display_only
     def _render_diagnostics_panel(self):
         if not self._can_display():
             return
@@ -4474,7 +4858,7 @@ class MaironDesktopApp:
             return False
         return True
 
-    @_presentation
+    @_display_only
     def _project_slice(self, marker):
         if marker is not self._scheduled:
             return
@@ -4495,7 +4879,12 @@ class MaironDesktopApp:
             if not self._checkpoint(generation):
                 return
             if done:
-                _, text = cursor.finish(diag.now())
+                projected = diag.now()
+                payload, text = cursor.finish(projected)
+                if not self._checkpoint(generation):
+                    return
+                if getattr(self, "_route", None) == "overview":
+                    text = _compact_overview(payload, cursor, projected)
                 if self._checkpoint(generation):
                     self._cursor = self._deadline = None
                     self._paint_diagnostics(text)
@@ -4913,8 +5302,8 @@ class MaironDesktopApp:
                 fill="x",
                 padx=20,
                 pady=(
-                    8,
                     2,
+                    1,
                 ),
             )
 
@@ -4952,7 +5341,7 @@ class MaironDesktopApp:
 
                 row.pack(
                     fill="x",
-                    padx=10,
+                    padx=2,
                     pady=1,
                 )
 
@@ -4977,16 +5366,19 @@ class MaironDesktopApp:
                     text="⋯",
                     font=(
                         self.font_family,
-                        12,
+                        9 if self._compact_sidebar else 12,
                         "bold",
                     ),
                     cursor="hand2",
                 )
                 _skin(menu_button, bg=bg_role, fg="muted")
+                row.session_id = session_id
+                _keyboard_action(menu_button, lambda button=menu_button, sid=session_id, name=title:
+                                 self._history_menu(button, sid, name))
 
                 menu_button.pack(
                     side="right",
-                    padx=8,
+                    padx=2,
                 )
 
                 label = tk.Label(
@@ -4995,7 +5387,7 @@ class MaironDesktopApp:
                     anchor="w",
                     font=(
                         self.font_family,
-                        9,
+                        8 if self._compact_sidebar else 9,
                         "bold"
                         if selected
                         else "normal",
@@ -5008,55 +5400,17 @@ class MaironDesktopApp:
                     side="left",
                     fill="both",
                     expand=True,
-                    padx=(4, 2),
+                    padx=(2, 0),
                 )
 
-                row.bind(
-                    "<Button-3>",
-                    lambda event, sid=session_id, title_value=title: (
-                        self._show_chat_menu(
-                            event,
-                            sid,
-                            title_value,
-                        )
-                    ),
-                )
-
-                label.bind(
-                    "<Button-3>",
-                    lambda event, sid=session_id, title_value=title: (
-                        self._show_chat_menu(
-                            event,
-                            sid,
-                            title_value,
-                        )
-                    ),
-                )
-
-                menu_button.bind(
-                    "<Button-1>",
-                    lambda event, sid=session_id, title_value=title: (
-                        self._show_chat_menu(
-                            event,
-                            sid,
-                            title_value,
-                        )
-                    ),
-                )
-
-                row.bind(
-                    "<Button-1>",
-                    lambda event, sid=session_id: self._open_chat(
-                        sid
-                    ),
-                )
-
-                label.bind(
-                    "<Button-1>",
-                    lambda event, sid=session_id: self._open_chat(
-                        sid
-                    ),
-                )
+                # Inspection changes focus only. Open is a separate labelled action.
+                for part in (row, label, menu_button):
+                    part.bind("<Button-3>", lambda event, sid=session_id, name=title:
+                              self._show_chat_menu(event, sid, name))
+                for part in (row, label):
+                    part.bind("<Button-1>", lambda event, button=menu_button: button.focus_set())
+                menu_button.bind("<Button-1>", lambda event, sid=session_id, name=title:
+                                 self._show_chat_menu(event, sid, name))
 
         self._on_recent_chats_frame_configure()
 
@@ -5072,21 +5426,44 @@ class MaironDesktopApp:
                 else previous_scroll
             )
 
+    def _history_menu(self, button, sid, name):
+        event = tk.Event()
+        event.widget = button
+        event.x_root = button.winfo_rootx()
+        event.y_root = button.winfo_rooty() + button.winfo_height()
+        self._show_chat_menu(event, sid, name)
+
     def _show_chat_menu(
         self,
         event,
         session_id: str,
         title: str,
     ) -> None:
+        source = event.widget
+        row = source if source.master is self.recent_chats_frame else source.master
+        owner, epoch = self.application, self.centre.epoch
+
+        def current():
+            return (self.centre.history_visible and self.centre.epoch == epoch
+                    and self.application is owner and row.winfo_exists() and row.winfo_viewable()
+                    and row.master is self.recent_chats_frame and row.session_id == session_id)
+
+        if not current():
+            return
+        previous = getattr(self, "_history_popup", None)
+        if previous is not None:
+            previous.destroy()
         menu = tk.Menu(
             self.root,
             tearoff=0,
         )
         _skin(menu)
+        self._history_popup = menu
+        menu.add_command(label="Open chat", command=lambda: current() and self._open_chat(session_id))
 
         menu.add_command(
             label="Rename",
-            command=lambda: (
+            command=lambda: current() and (
                 self._rename_chat(
                     session_id,
                     title,
@@ -5096,7 +5473,7 @@ class MaironDesktopApp:
 
         menu.add_command(
             label="Delete",
-            command=lambda: (
+            command=lambda: current() and (
                 self._delete_chat(
                     session_id,
                     title,
@@ -5252,7 +5629,7 @@ class MaironDesktopApp:
             )
 
         self._refresh_recent_chats()
-        self.input.focus_set()
+        self._focus_composer()
 
     def _new_chat(
         self,
@@ -5297,7 +5674,7 @@ class MaironDesktopApp:
         )
 
         self._refresh_recent_chats()
-        self.input.focus_set()
+        self._focus_composer()
 
     def _open_chat(
         self,
@@ -5378,7 +5755,7 @@ class MaironDesktopApp:
         )
 
         self._refresh_recent_chats()
-        self.input.focus_set()
+        self._focus_composer()
 
     # --------------------------------------------------
     # Sending / approvals
@@ -5408,7 +5785,8 @@ class MaironDesktopApp:
         self,
     ) -> None:
         if (
-            self.busy
+            not self._chat_active()
+            or self.busy
             or self.pending_approval
             or self.application
             is None
@@ -5485,7 +5863,8 @@ class MaironDesktopApp:
         self,
     ) -> None:
         if (
-            self.application is None
+            not self._chat_active()
+            or self.application is None
             or self.pending_approval
             or self.speaking
         ):
@@ -5704,6 +6083,7 @@ class MaironDesktopApp:
             return
 
         self.pending_approval = False
+        self._sync_activity()
 
         self._hide_approval()
 
@@ -5923,12 +6303,10 @@ class MaironDesktopApp:
         if kind == "agent_status":
             self._observe_agent(payload, event[2] if len(event) > 2 else None)
 
-            _foreground(
-                self.agent_label, self.theme, "success_text" if payload else "danger_text",
-                text="●  Agent startup: reached" if payload else "●  Agent startup: unavailable",
-            )
+            self._fit_footer()
 
         elif kind == "application_ready":
+            self._agent_check_pending = False
             self._revoke_diagnostics()
             self._config_owner = self._config_sample = None
             self.application = payload
@@ -5938,22 +6316,7 @@ class MaironDesktopApp:
                 self.application.session_status()
             )
 
-            cloud_text = (
-                "Cloud client present"
-                if status[
-                    "cloud_available"
-                ]
-                else "Cloud client absent"
-            )
-
-            self.model_label.config(
-                text=(
-                    "Configured: "
-                    + diag.model_category(status["local_model"])
-                    + "\n"
-                    + cloud_text
-                ),
-            )
+            self._startup_failed = False
 
             self._append_system_message(
                 self._greeting(
@@ -5985,8 +6348,9 @@ class MaironDesktopApp:
             )
 
             self._bind_diagnostics(status)
+            self._fit_footer()
             self._refresh_recent_chats()
-            self.input.focus_set()
+            self._focus_composer()
 
             if self._research_delivery_after_id is None:
                 self._research_delivery_after_id = (
@@ -5997,7 +6361,10 @@ class MaironDesktopApp:
                 )
 
         elif kind == "bootstrap_error":
+            self._agent_check_pending = False
             self._hide_thinking()
+            self._startup_failed = True
+            self._fit_footer()
 
             self._set_status(
                 "Startup failed",
@@ -6174,7 +6541,7 @@ class MaironDesktopApp:
                     "success_text",
                 )
 
-            self.input.focus_set()
+            self._focus_composer()
 
         elif kind == "debug":
             # A private completion signal, never a message parser.
@@ -6202,6 +6569,7 @@ class MaironDesktopApp:
             "action_approval_required",
         }:
             self.pending_approval = True
+            self._sync_activity()
 
             self.send_button.set_enabled(
                 False
@@ -6310,7 +6678,7 @@ class MaironDesktopApp:
             )
         )
 
-        self.input.focus_set()
+        self._focus_composer()
 
     # --------------------------------------------------
     # Approval UI
@@ -6417,6 +6785,7 @@ class MaironDesktopApp:
         text: str,
         role: str,
     ) -> None:
+        self._sync_activity()
         self.status_label.config(
             text=text
         )
@@ -6506,6 +6875,8 @@ class MaironDesktopApp:
     ) -> None:
         self._closing_diagnostics = True
         self._revoke_diagnostics()
+        if hasattr(self, "centre"):
+            self.centre.close()
         self._hide_thinking()
         self.theme_paints.close()
         if self._chrome_after is not None:
@@ -6594,7 +6965,7 @@ def main():
             pass
 
     MaironDesktopApp(
-        root
+        root, initial_destination="overview"
     )
 
     root.mainloop()
